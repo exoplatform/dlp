@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.exoplatform.commons.search.index.IndexingService;
 import org.exoplatform.commons.utils.CommonsUtils;
+import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.dlp.domain.DlpPositiveItemEntity;
 import org.exoplatform.dlp.domain.RestoredDlpItemEntity;
@@ -34,6 +35,7 @@ import org.exoplatform.dlp.service.RestoredDlpItemService;
 import org.exoplatform.ecms.legacy.search.data.SearchContext;
 import org.exoplatform.ecms.legacy.search.data.SearchResult;
 import org.exoplatform.services.cms.documents.TrashService;
+import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.cms.impl.Utils;
 import org.exoplatform.services.cms.link.LinkManager;
 import org.exoplatform.services.jcr.RepositoryService;
@@ -388,6 +390,12 @@ public class FileDlpConnector extends DlpServiceConnector {
     if (node != null) {
       node.addMixin(EXO_RESTORE_LOCATION);
       node.setProperty(RESTORE_PATH, restorePath);
+      // The drive the file was taken from, as the Recycle Bin's deletion
+      // records it, for the release's test (481621).
+      RecycleBinDriveMark driveMark = getDriveMark();
+      if (driveMark != null) {
+        driveMark.mark(node, restorePath);
+      }
       node.save();
     }
   }
@@ -426,7 +434,15 @@ public class FileDlpConnector extends DlpServiceConnector {
     Session restoreSession = securityHomeNode.getSession();
     Node securityNode = (Node) restoreSession.getItem(securityNodePath);
     String restorePath = securityNode.getProperty(RESTORE_PATH).getString();
-    restoreSession.getWorkspace().move(securityNodePath, restorePath);
+    RecycleBinDriveMark driveMark = getDriveMark();
+    if (driveMark == null) {
+      restoreSession.getWorkspace().move(securityNodePath, restorePath);
+    } else {
+      // Back into the drive it was taken from, the file is no arrival in a
+      // space: it keeps its own access (481621).
+      driveMark.moveBack(restoreSession, securityNodePath, restorePath);
+      driveMark.unmark(restoreSession.getNodeByUUID(securityNode.getUUID()));
+    }
     // we set the EXO_LAST_MODIFIER to set the updater who validate the document in dlp administration.
     if(securityNode.hasProperty(NodetypeConstant.EXO_LAST_MODIFIER)){
       restoreSession.getNodeByUUID(securityNode.getUUID())
@@ -435,6 +451,13 @@ public class FileDlpConnector extends DlpServiceConnector {
     removeRestorePathInfo(restoreSession, restorePath);
     securityHomeNode.save();
     restoreSession.save();
+  }
+
+  /**
+   * @return the Recycle Bin's drive mark, null when no addon registers one
+   */
+  RecycleBinDriveMark getDriveMark() {
+    return ExoContainerContext.getService(RecycleBinDriveMark.class);
   }
 
   private void removeRestorePathInfo(Session session, String restorePath) throws Exception {
