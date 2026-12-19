@@ -177,8 +177,10 @@ public class FileDlpConnectorTest {
   /**
    * A released file goes back through the Recycle Bin's drive mark when one is
    * registered, which tells the move listener whether it is back in the drive
-   * it was taken from, and loses the mark the quarantine gave it; with none,
-   * the plain move of {@link #restorePositiveItem()}.
+   * it was taken from, and loses the mark the quarantine gave it once it is
+   * back, the mark being what that test reads; with none, the plain move of
+   * {@link #restorePositiveItem()}. Mutant: the mark taken off before the
+   * move (the file arrives).
    */
   @Test
   public void aReleasedFileGoesBackThroughTheDriveMarkAndLosesTheMark() throws Exception {
@@ -211,8 +213,9 @@ public class FileDlpConnectorTest {
 
       fileDlpConnector.restorePositiveItem("1");
 
-      verify(driveMark).moveBack(session, "path", "restorePath");
-      verify(driveMark).unmark(released);
+      InOrder inOrder = inOrder(driveMark);
+      inOrder.verify(driveMark).moveBack(session, "path", "restorePath");
+      inOrder.verify(driveMark).unmark(released);
       verify(session, never()).getWorkspace();
       verify(indexingService).reindex("file", "1");
     } finally {
