@@ -390,13 +390,30 @@ public class FileDlpConnector extends DlpServiceConnector {
     if (node != null) {
       node.addMixin(EXO_RESTORE_LOCATION);
       node.setProperty(RESTORE_PATH, restorePath);
-      // The drive the file was taken from, as the Recycle Bin's deletion
-      // records it, for the release's test (481621).
-      RecycleBinDriveMark driveMark = getDriveMark();
-      if (driveMark != null) {
-        driveMark.mark(node, restorePath);
-      }
       node.save();
+      markDrive(node, restorePath);
+    }
+  }
+
+  /**
+   * Records the drive the file was taken from, as the Recycle Bin's deletion
+   * records it, for the release's test (481621), in a save of its own: a drive
+   * that cannot be resolved leaves the file with its restore path and no drive,
+   * released as a file quarantined before the drive was recorded.
+   */
+  private void markDrive(Node node, String restorePath) throws RepositoryException {
+    RecycleBinDriveMark driveMark = getDriveMark();
+    if (driveMark == null) {
+      return;
+    }
+    try {
+      driveMark.mark(node, restorePath);
+      node.save();
+    } catch (RepositoryException | RuntimeException e) {
+      LOGGER.warn("The drive the quarantined file {} was taken from could not be recorded: released to a space's drive, it will take the space's access",
+                  restorePath,
+                  e);
+      node.refresh(false);
     }
   }
 

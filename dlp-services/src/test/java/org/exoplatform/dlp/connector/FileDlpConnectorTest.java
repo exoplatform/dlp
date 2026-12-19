@@ -42,6 +42,8 @@ import static org.mockito.Mockito.*;
 @RunWith(MockitoJUnitRunner.class)
 public class FileDlpConnectorTest {
 
+  private static final String                            QUARANTINED_FROM      = "/Groups/spaces/space/Documents/fileName";
+
   private static final MockedStatic<ExoContainerContext> EXO_CONTAINER_CONTEXT = mockStatic(ExoContainerContext.class);
 
   private static final MockedStatic<CommonsUtils>        COMMONS_UTILS         = mockStatic(CommonsUtils.class);
@@ -220,45 +222,46 @@ public class FileDlpConnectorTest {
 
   /**
    * A file put in quarantine records the drive it was taken from, as the
-   * Recycle Bin's deletion does, in the save that records where it goes back:
-   * the release's test reads it.
+   * Recycle Bin's deletion does, once where it goes back is saved: the
+   * release's test reads it.
    */
   @Test
   public void aQuarantinedFileRecordsTheDriveItWasTakenFrom() throws Exception {
     RecycleBinDriveMark driveMark = mock(RecycleBinDriveMark.class);
     EXO_CONTAINER_CONTEXT.when(() -> ExoContainerContext.getService(RecycleBinDriveMark.class)).thenReturn(driveMark);
     try {
-      ManageableRepository repository = mock(ManageableRepository.class);
-      when(repositoryService.getCurrentRepository()).thenReturn(repository);
-      ExtendedSession session = mock(ExtendedSession.class);
-      SessionProvider sessionProvider = mock(SessionProvider.class);
-      WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
-      when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
-      when(session.getWorkspace()).thenReturn(mock(Workspace.class));
-      String path = "/Groups/spaces/space/Documents/fileName";
-      Node item = mock(Node.class);
-      when(session.getNodeByIdentifier("1")).thenReturn(item);
-      when(item.getName()).thenReturn("fileName");
-      when(item.getPath()).thenReturn(path);
-      when(item.getUUID()).thenReturn("123");
-      COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(mock(DlpPositiveItemService.class));
-      when(dlpOperationProcessor.getKeywords()).thenReturn("test");
-      Node quarantineHome = mock(Node.class);
-      Node quarantined = mock(Node.class);
-      NodeIterator quarantinedNodes = mock(NodeIterator.class);
-      when(session.getItem("/Quarantine")).thenReturn(quarantineHome);
-      when(quarantineHome.getNodes("fileName")).thenReturn(quarantinedNodes);
-      when(quarantinedNodes.hasNext()).thenReturn(true, false);
-      when(quarantinedNodes.nextNode()).thenReturn(quarantined);
-      SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
-      searchResult.setExcerpts(Map.of("title", List.of("test")));
-
-      fileDlpConnector.treatItem("1", List.of(searchResult));
+      Node quarantined = quarantineAFile();
 
       InOrder inOrder = inOrder(quarantined, driveMark);
-      inOrder.verify(quarantined).setProperty("exo:restorePath", path);
-      inOrder.verify(driveMark).mark(quarantined, path);
+      inOrder.verify(quarantined).setProperty("exo:restorePath", QUARANTINED_FROM);
       inOrder.verify(quarantined).save();
+      inOrder.verify(driveMark).mark(quarantined, QUARANTINED_FROM);
+      inOrder.verify(quarantined).save();
+    } finally {
+      EXO_CONTAINER_CONTEXT.reset();
+    }
+  }
+
+  /**
+   * A drive the quarantine cannot record leaves the file with the path it
+   * goes back to, saved before: it is released as a file that records no
+   * drive. Mutant: the drive recorded in the save of the restore path (the
+   * path is lost with it).
+   */
+  @Test
+  public void aDriveThatCannotBeRecordedLeavesTheFileItsRestorePath() throws Exception {
+    RecycleBinDriveMark driveMark = mock(RecycleBinDriveMark.class);
+    EXO_CONTAINER_CONTEXT.when(() -> ExoContainerContext.getService(RecycleBinDriveMark.class)).thenReturn(driveMark);
+    doThrow(new RepositoryException("no drive")).when(driveMark).mark(any(Node.class), eq(QUARANTINED_FROM));
+    try {
+      Node quarantined = quarantineAFile();
+
+      InOrder inOrder = inOrder(quarantined, driveMark);
+      inOrder.verify(quarantined).setProperty("exo:restorePath", QUARANTINED_FROM);
+      inOrder.verify(quarantined).save();
+      inOrder.verify(driveMark).mark(quarantined, QUARANTINED_FROM);
+      inOrder.verify(quarantined).refresh(false);
+      verify(quarantined, times(1)).save();
     } finally {
       EXO_CONTAINER_CONTEXT.reset();
     }
@@ -349,5 +352,35 @@ public class FileDlpConnectorTest {
     when(item.getPath()).thenReturn("path");
     WCM_CORE_UTILS.when(() -> WCMCoreUtils.getLinkInDocumentsApplication(item.getPath())).thenReturn("/url/path");
     assertEquals("/url/path", fileDlpConnector.getItemUrl("1"));
+  }
+
+  /** Puts in quarantine a file of a space's drive, as the scan does, and returns its node in the quarantine. */
+  private Node quarantineAFile() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    when(session.getWorkspace()).thenReturn(mock(Workspace.class));
+    Node item = mock(Node.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn(QUARANTINED_FROM);
+    when(item.getUUID()).thenReturn("123");
+    COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(mock(DlpPositiveItemService.class));
+    when(dlpOperationProcessor.getKeywords()).thenReturn("test");
+    Node quarantineHome = mock(Node.class);
+    Node quarantined = mock(Node.class);
+    NodeIterator quarantinedNodes = mock(NodeIterator.class);
+    when(session.getItem("/Quarantine")).thenReturn(quarantineHome);
+    when(quarantineHome.getNodes("fileName")).thenReturn(quarantinedNodes);
+    when(quarantinedNodes.hasNext()).thenReturn(true, false);
+    when(quarantinedNodes.nextNode()).thenReturn(quarantined);
+    SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
+    searchResult.setExcerpts(Map.of("title", List.of("test")));
+
+    fileDlpConnector.treatItem("1", List.of(searchResult));
+    return quarantined;
   }
 }
