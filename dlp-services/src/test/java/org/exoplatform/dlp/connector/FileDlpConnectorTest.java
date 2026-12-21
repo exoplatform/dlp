@@ -205,7 +205,9 @@ public class FileDlpConnectorTest {
     when(session.getWorkspace()).thenReturn(workspace);
     doThrow(new RepositoryException("move")).when(workspace).move("path", "restorePath");
     Node link = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    // Read only by a release that clears the links before its move.
+    lenient().when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    lenient().when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
 
     assertFalse(fileDlpConnector.restorePositiveItem("1"));
     verify(indexingService, never()).reindex("file", "1");
@@ -234,7 +236,9 @@ public class FileDlpConnectorTest {
     when(item.getPath()).thenReturn("path");
     when(session.getItem("/Quarantine")).thenThrow(new PathNotFoundException("/Quarantine"));
     Node link = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    // Read only by a release that clears the links before its move.
+    lenient().when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    lenient().when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
 
     assertFalse(fileDlpConnector.restorePositiveItem("1"));
     verify(session, never()).getWorkspace();
