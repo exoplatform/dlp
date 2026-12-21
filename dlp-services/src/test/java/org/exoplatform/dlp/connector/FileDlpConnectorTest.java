@@ -430,6 +430,41 @@ public class FileDlpConnectorTest {
     fileDlpConnector.treatItem("1", List.of(searchResult));
     verify(indexingService, times(1)).unindex("file", "1");
     verify(workspace, times(1)).move(item.getPath(), "/Quarantine/fileName");
+    verify(link).addMixin("exo:exoDlpItem");
+  }
+
+  /**
+   * A file whose move into the quarantine fails leaves its links as they
+   * were: a marked link is hidden from its folder's listing, and with no DLP
+   * item saved nothing would ever clear it. Mutant: the links marked before
+   * the move.
+   */
+  @Test
+  public void aQuarantineWhoseMoveFailsLeavesTheLinksUnmarked() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getWorkspace()).thenReturn(workspace);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("/path");
+    when(item.getUUID()).thenReturn("123");
+    Node link = mock(Node.class);
+    // Read only by a quarantine that marks the links before its move.
+    lenient().when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    doThrow(new RepositoryException("move")).when(workspace).move("/path", "/Quarantine/fileName");
+    SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
+    searchResult.setExcerpts(Map.of("title", List.of("test")));
+
+    fileDlpConnector.treatItem("1", List.of(searchResult));
+
+    verify(link, never()).addMixin("exo:exoDlpItem");
+    verify(indexingService, never()).unindex("file", "1");
   }
 
   @Test

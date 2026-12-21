@@ -252,8 +252,15 @@ public class FileDlpConnector extends DlpServiceConnector {
       if (!node.getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/")
           && (restoredDlpItem == null || getNodeLastModifiedDate(node) > restoredDlpItem.getDetectionDate())) {
         LOGGER.debug("Item {} is put in DLP quarantine", entityId);
-        addMixinForRestoredItemSymlinks(node);
         workspace.move(node.getPath(), "/" + DLP_QUARANTINE_FOLDER + "/" + fileName);
+        // Its links are marked once it is in quarantine: a move that fails
+        // leaves them as they were, and a failure marking them does not keep
+        // the file from its DLP item.
+        try {
+          addMixinForRestoredItemSymlinks(node);
+        } catch (Exception e) {
+          LOGGER.error("The links to the quarantined file {} could not be marked", fileName, e);
+        }
         indexingService.unindex(TYPE, entityId);
         saveDlpPositiveItem(node, searchResults);
         addRestorePathInfo(node.getName(), restorePath);
