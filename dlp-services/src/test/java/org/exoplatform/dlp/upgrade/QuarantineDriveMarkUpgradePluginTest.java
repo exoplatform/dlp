@@ -41,10 +41,12 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 
 import org.exoplatform.commons.api.settings.SettingService;
+import org.exoplatform.commons.search.index.IndexingService;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
 import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.jcr.RepositoryService;
+import org.exoplatform.services.jcr.core.ExtendedNode;
 import org.exoplatform.services.jcr.core.ManageableRepository;
 import org.exoplatform.services.jcr.ext.common.SessionProvider;
 
@@ -60,6 +62,8 @@ public class QuarantineDriveMarkUpgradePluginTest {
 
   private RecycleBinDriveMark           driveMark;
 
+  private IndexingService               indexingService;
+
   private QuarantineDriveMarkUpgradePlugin plugin;
 
   @Before
@@ -73,7 +77,8 @@ public class QuarantineDriveMarkUpgradePluginTest {
     session = mock(Session.class);
     when(systemProvider.getSession("collaboration", repository)).thenReturn(session);
     driveMark = mock(RecycleBinDriveMark.class);
-    plugin = new QuarantineDriveMarkUpgradePlugin(mock(SettingService.class), repositoryService, params());
+    indexingService = mock(IndexingService.class);
+    plugin = new QuarantineDriveMarkUpgradePlugin(mock(SettingService.class), repositoryService, indexingService, params());
   }
 
   @After
@@ -84,17 +89,37 @@ public class QuarantineDriveMarkUpgradePluginTest {
   /**
    * A file of the quarantine that records no drive is marked with the drive
    * of its restore path, and saved, so its release takes the Recycle Bin's
-   * test (481664). Mutant: the restore path not read (nothing marked).
+   * test (481664), then left out of the index as the quarantine leaves it.
+   * Mutants: the restore path not read (nothing marked); the file not taken
+   * out of the index.
    */
   @Test
   public void aFileThatRecordsNoDriveIsMarkedFromItsRestorePath() throws Exception {
     Node file = file("report.txt", TAKEN_FROM, false);
+    when(file.hasProperty("exo:recycleBinOwner")).thenReturn(false, true);
     quarantineHolds(file);
 
     assertEquals(1, plugin.markQuarantinedFiles(driveMark));
 
     verify(driveMark).mark(file, TAKEN_FROM);
     verify(session).save();
+    verify(indexingService).unindex("file", "id-report.txt");
+  }
+
+  /**
+   * A file whose drive is not resolved records none: it is not counted as
+   * marked, and stays out of the index. Mutant: the file counted once the
+   * mark returns.
+   */
+  @Test
+  public void aFileWhoseDriveIsNotResolvedIsNotCounted() throws Exception {
+    Node file = file("report.txt", TAKEN_FROM, false);
+    quarantineHolds(file);
+
+    assertEquals(0, plugin.markQuarantinedFiles(driveMark));
+
+    verify(driveMark).mark(file, TAKEN_FROM);
+    verify(indexingService).unindex("file", "id-report.txt");
   }
 
   /**
@@ -111,25 +136,28 @@ public class QuarantineDriveMarkUpgradePluginTest {
 
     assertEquals(0, plugin.markQuarantinedFiles(driveMark));
 
-    verifyNoInteractions(driveMark);
+    verifyNoInteractions(driveMark, indexingService);
     verify(session, never()).save();
   }
 
   /**
    * A file whose drive cannot be recorded is left as it was, its pending
-   * change discarded, and the next one is still marked. Mutant: the failure
-   * ending the run (the next file left unmarked).
+   * change discarded and the file out of the index, and the next one is still
+   * marked. Mutants: the failure ending the run (the next file left
+   * unmarked); a file that failed not taken out of the index.
    */
   @Test
   public void aFileThatCannotBeMarkedDoesNotStopTheOthers() throws Exception {
     Node failing = file("failing.txt", TAKEN_FROM, false);
     Node next = file("next.txt", "/Groups/spaces/team/Documents/next.txt", false);
+    when(next.hasProperty("exo:recycleBinOwner")).thenReturn(false, true);
     doThrow(new RepositoryException("resolve")).when(driveMark).mark(failing, TAKEN_FROM);
     quarantineHolds(failing, next);
 
     assertEquals(1, plugin.markQuarantinedFiles(driveMark));
 
     verify(session).refresh(false);
+    verify(indexingService).unindex("file", "id-failing.txt");
     verify(driveMark).mark(next, "/Groups/spaces/team/Documents/next.txt");
   }
 
@@ -141,6 +169,7 @@ public class QuarantineDriveMarkUpgradePluginTest {
   public void withNoDriveMarkNothingIsMarked() throws Exception {
     QuarantineDriveMarkUpgradePlugin noMark = new QuarantineDriveMarkUpgradePlugin(mock(SettingService.class),
                                                                                    repositoryService,
+                                                                                   indexingService,
                                                                                    params()) {
       @Override
       void awaitServerStartup() {
@@ -170,7 +199,8 @@ public class QuarantineDriveMarkUpgradePluginTest {
   }
 
   private Node file(String name, String restorePath, boolean recordsADrive) throws RepositoryException {
-    Node file = mock(Node.class);
+    ExtendedNode file = mock(ExtendedNode.class);
+    when(file.getIdentifier()).thenReturn("id-" + name);
     when(file.getPath()).thenReturn("/Quarantine/" + name);
     when(file.hasProperty("exo:restorePath")).thenReturn(true);
     when(file.hasProperty("exo:recycleBinOwner")).thenReturn(recordsADrive);

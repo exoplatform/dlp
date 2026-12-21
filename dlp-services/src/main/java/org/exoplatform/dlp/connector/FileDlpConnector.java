@@ -253,17 +253,21 @@ public class FileDlpConnector extends DlpServiceConnector {
           && (restoredDlpItem == null || getNodeLastModifiedDate(node) > restoredDlpItem.getDetectionDate())) {
         LOGGER.debug("Item {} is put in DLP quarantine", entityId);
         workspace.move(node.getPath(), "/" + DLP_QUARANTINE_FOLDER + "/" + fileName);
-        // Its links are marked once it is in quarantine: a move that fails
-        // leaves them as they were, and a failure marking them does not keep
-        // the file from its DLP item.
         try {
-          addMixinForRestoredItemSymlinks(node);
-        } catch (Exception e) {
-          LOGGER.error("The links to the quarantined file {} could not be marked", fileName, e);
+          // Its links are marked once it is in quarantine: a move that fails
+          // leaves them as they were, and a failure marking them does not keep
+          // the file from its DLP item.
+          try {
+            addMixinForRestoredItemSymlinks(node);
+          } catch (Exception e) {
+            LOGGER.error("The links to the quarantined file {} could not be marked", fileName, e);
+          }
+          saveDlpPositiveItem(node, searchResults);
+          addRestorePathInfo(node.getName(), restorePath);
+        } finally {
+          // Queued last, after every write to the quarantined file.
+          indexingService.unindex(TYPE, entityId);
         }
-        indexingService.unindex(TYPE, entityId);
-        saveDlpPositiveItem(node, searchResults);
-        addRestorePathInfo(node.getName(), restorePath);
         long endTime = System.currentTimeMillis();
         long totalTime = endTime - startTime;
         LOGGER.info("service={} operation={} parameters=\"fileName:{}\" status=ok "
@@ -560,8 +564,13 @@ public class FileDlpConnector extends DlpServiceConnector {
     List<Node> itemLinks = linkManager.getAllLinks(node, NodetypeConstant.EXO_SYMLINK, WCMCoreUtils.getSystemSessionProvider());
     if (itemLinks != null && !itemLinks.isEmpty()) {
       for (Node nodeLink : itemLinks) {
-        nodeLink.addMixin(EXO_DLP_ITEM_MIXIN);
-        nodeLink.save();
+        // A link that cannot be marked leaves the others marked.
+        try {
+          nodeLink.addMixin(EXO_DLP_ITEM_MIXIN);
+          nodeLink.save();
+        } catch (RepositoryException | RuntimeException e) {
+          LOGGER.error("A link to the quarantined file {} could not be marked", node.getName(), e);
+        }
       }
     }
   }
@@ -570,9 +579,14 @@ public class FileDlpConnector extends DlpServiceConnector {
     List<Node> itemLinks = linkManager.getAllLinks(node, NodetypeConstant.EXO_SYMLINK, WCMCoreUtils.getSystemSessionProvider());
     if (itemLinks != null && !itemLinks.isEmpty()) {
       for (Node nodeLink : itemLinks) {
-        if (nodeLink.isNodeType(EXO_DLP_ITEM_MIXIN)) {
-          nodeLink.removeMixin(EXO_DLP_ITEM_MIXIN);
-          nodeLink.save();
+        // A link that cannot be cleared leaves the others cleared.
+        try {
+          if (nodeLink.isNodeType(EXO_DLP_ITEM_MIXIN)) {
+            nodeLink.removeMixin(EXO_DLP_ITEM_MIXIN);
+            nodeLink.save();
+          }
+        } catch (RepositoryException | RuntimeException e) {
+          LOGGER.error("A link to the released file {} could not be cleared", node.getName(), e);
         }
       }
     }

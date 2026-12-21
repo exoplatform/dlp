@@ -158,7 +158,7 @@ public class FileDlpConnectorTest {
     Node failingLink = mock(Node.class);
     when(failingLink.isNodeType("exo:exoDlpItem")).thenReturn(true);
     doThrow(new RepositoryException("link")).when(failingLink).removeMixin("exo:exoDlpItem");
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link, clearedLink, failingLink));
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(failingLink, link, clearedLink));
     when(session.getItem("/Quarantine")).thenReturn(item);
     when(item.getSession()).thenReturn(session);
     when(item.getProperty("exo:restorePath")).thenReturn(property);
@@ -173,6 +173,7 @@ public class FileDlpConnectorTest {
     assertTrue(fileDlpConnector.restorePositiveItem("1"));
 
     verify(workspace, times(1)).move("path", "restorePath");
+    // A link that cannot be cleared leaves the links after it cleared.
     verify(link, times(1)).removeMixin("exo:exoDlpItem");
     verify(link, times(1)).save();
     // A link that no longer has the mark is left: removing it again throws (481664).
@@ -413,10 +414,11 @@ public class FileDlpConnectorTest {
     when(restoredDlpItemService.getRestoredDlpItemByReference(item.getUUID())).thenReturn(null);
     Node link = mock(Node.class);
     // A link that cannot be marked does not keep the file, then in
-    // quarantine, from being unindexed and given its DLP item.
+    // quarantine, from being unindexed and given its DLP item, nor the links
+    // after it from being marked.
     Node failingLink = mock(Node.class);
     doThrow(new RepositoryException("link")).when(failingLink).addMixin("exo:exoDlpItem");
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link, failingLink));
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(failingLink, link));
     when(item.getPath()).thenReturn("/path");
     COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(mock(DlpPositiveItemService.class));
     Property titleProperty = mock(Property.class);
@@ -433,12 +435,20 @@ public class FileDlpConnectorTest {
     when(session.getItem("/Quarantine")).thenReturn(item);
     NodeIterator nodeIterator = mock(NodeIterator.class);
     when(item.getNodes("fileName")).thenReturn(nodeIterator);
-    when(nodeIterator.hasNext()).thenReturn(false);
+    Node quarantined = mock(Node.class);
+    when(nodeIterator.hasNext()).thenReturn(true, false);
+    when(nodeIterator.nextNode()).thenReturn(quarantined);
 
     fileDlpConnector.treatItem("1", List.of(searchResult));
     verify(indexingService, times(1)).unindex("file", "1");
     verify(workspace, times(1)).move(item.getPath(), "/Quarantine/fileName");
     verify(link).addMixin("exo:exoDlpItem");
+    verify(link).save();
+    // The file leaves the index once its restore path is written. Mutant: the
+    // unindex queued before the quarantine's writes.
+    InOrder written = inOrder(quarantined, indexingService);
+    written.verify(quarantined).save();
+    written.verify(indexingService).unindex("file", "1");
   }
 
   /**
@@ -473,6 +483,39 @@ public class FileDlpConnectorTest {
 
     verify(link, never()).addMixin("exo:exoDlpItem");
     verify(indexingService, never()).unindex("file", "1");
+  }
+
+  /**
+   * A quarantine whose DLP item cannot be saved still leaves the file out of
+   * the index. Mutant: the unindex queued only once the item and the restore
+   * path are written.
+   */
+  @Test
+  public void aQuarantineWhoseItemCannotBeSavedStillUnindexesTheFile() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getWorkspace()).thenReturn(workspace);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("/path");
+    when(item.getUUID()).thenReturn("123");
+    DlpPositiveItemService dlpPositiveItemService = mock(DlpPositiveItemService.class);
+    COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(dlpPositiveItemService);
+    doThrow(new IllegalStateException("item")).when(dlpPositiveItemService).addDlpPositiveItem(any());
+    when(dlpOperationProcessor.getKeywords()).thenReturn("test");
+    SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
+    searchResult.setExcerpts(Map.of("title", List.of("test")));
+
+    fileDlpConnector.treatItem("1", List.of(searchResult));
+
+    verify(workspace).move("/path", "/Quarantine/fileName");
+    verify(indexingService).unindex("file", "1");
   }
 
   @Test

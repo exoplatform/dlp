@@ -22,6 +22,7 @@ import javax.jcr.RepositoryException;
 import javax.jcr.Session;
 
 import org.exoplatform.commons.api.settings.SettingService;
+import org.exoplatform.commons.search.index.IndexingService;
 import org.exoplatform.commons.upgrade.UpgradeProductPlugin;
 import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.container.PortalContainer;
@@ -30,6 +31,7 @@ import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.dlp.connector.FileDlpConnector;
 import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.jcr.RepositoryService;
+import org.exoplatform.services.jcr.core.ExtendedNode;
 import org.exoplatform.services.jcr.ext.common.SessionProvider;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
@@ -58,11 +60,15 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
 
   private final RepositoryService repositoryService;
 
+  private final IndexingService   indexingService;
+
   public QuarantineDriveMarkUpgradePlugin(SettingService settingService,
                                           RepositoryService repositoryService,
+                                          IndexingService indexingService,
                                           InitParams initParams) {
     super(settingService, initParams);
     this.repositoryService = repositoryService;
+    this.indexingService = indexingService;
   }
 
   @Override
@@ -117,6 +123,9 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
     return ExoContainerContext.getService(RecycleBinDriveMark.class);
   }
 
+  /**
+   * @return true when the file then records the drive it was taken from
+   */
   private boolean mark(Session session, Node file, RecycleBinDriveMark driveMark) {
     String path = null;
     try {
@@ -124,9 +133,15 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
       if (!file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
         return false;
       }
+    } catch (RepositoryException | RuntimeException e) {
+      LOG.warn("{}: the quarantined file {} could not be read", DESCRIPTION, path, e);
+      return false;
+    }
+    try {
       driveMark.mark(file, file.getProperty(RESTORE_PATH).getString());
       session.save();
-      return true;
+      // A drive that is not resolved records nothing.
+      return file.hasProperty(RECYCLE_BIN_OWNER);
     } catch (RepositoryException | RuntimeException e) {
       LOG.warn("{}: the drive the quarantined file {} was taken from could not be recorded", DESCRIPTION, path, e);
       try {
@@ -135,6 +150,17 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
         LOG.warn("{}: the pending change of {} could not be discarded", DESCRIPTION, path, refreshError);
       }
       return false;
+    } finally {
+      // Written or not, the file stays out of the index, as the quarantine leaves it.
+      unindex(file, path);
+    }
+  }
+
+  private void unindex(Node file, String path) {
+    try {
+      indexingService.unindex(FileDlpConnector.TYPE, ((ExtendedNode) file).getIdentifier());
+    } catch (RepositoryException | RuntimeException e) {
+      LOG.warn("{}: the quarantined file {} could not be taken out of the index", DESCRIPTION, path, e);
     }
   }
 
