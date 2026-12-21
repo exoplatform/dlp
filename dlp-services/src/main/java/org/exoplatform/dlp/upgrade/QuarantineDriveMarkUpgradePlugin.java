@@ -1,0 +1,141 @@
+/*
+ * Copyright (C) 2026 eXo Platform SAS
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <gnu.org/licenses>.
+ */
+package org.exoplatform.dlp.upgrade;
+
+import javax.jcr.Node;
+import javax.jcr.NodeIterator;
+import javax.jcr.RepositoryException;
+import javax.jcr.Session;
+
+import org.exoplatform.commons.api.settings.SettingService;
+import org.exoplatform.commons.upgrade.UpgradeProductPlugin;
+import org.exoplatform.container.ExoContainerContext;
+import org.exoplatform.container.PortalContainer;
+import org.exoplatform.container.monitor.jvm.ServerStartupWaiter;
+import org.exoplatform.container.xml.InitParams;
+import org.exoplatform.dlp.connector.FileDlpConnector;
+import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
+import org.exoplatform.services.jcr.RepositoryService;
+import org.exoplatform.services.jcr.ext.common.SessionProvider;
+import org.exoplatform.services.log.ExoLogger;
+import org.exoplatform.services.log.Log;
+
+/**
+ * Records, once, the drive each file already in quarantine was taken from,
+ * read from its saved restore path, as the quarantine records it from now on
+ * (481664): the release of such a file then takes the Recycle Bin's test, as
+ * the release of a file quarantined since does. A file that already records
+ * a drive is left as it is; a file whose drive cannot be recorded is logged
+ * and left as it was, and the others go on. With no drive mark registered,
+ * nothing is recorded. It runs once the server has started, since the drive
+ * mark is a Spring service of the documents add-on.
+ */
+public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
+
+  private static final Log    LOG                 = ExoLogger.getLogger(QuarantineDriveMarkUpgradePlugin.class);
+
+  private static final String DESCRIPTION         = "Drive of the files already in quarantine";
+
+  private static final String COLLABORATION_WS    = "collaboration";
+
+  private static final String RESTORE_PATH        = "exo:restorePath";
+
+  private static final String RECYCLE_BIN_OWNER   = "exo:recycleBinOwner";
+
+  private final RepositoryService repositoryService;
+
+  public QuarantineDriveMarkUpgradePlugin(SettingService settingService,
+                                          RepositoryService repositoryService,
+                                          InitParams initParams) {
+    super(settingService, initParams);
+    this.repositoryService = repositoryService;
+  }
+
+  @Override
+  public void processUpgrade(String oldVersion, String newVersion) {
+    try {
+      awaitServerStartup();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted before the server had started: the files in quarantine are not marked", e);
+    }
+    RecycleBinDriveMark driveMark = getDriveMark();
+    if (driveMark == null) {
+      LOG.info("{}: no drive mark registered, the files in quarantine are left as they are", DESCRIPTION);
+      return;
+    }
+    int marked = markQuarantinedFiles(driveMark);
+    LOG.info("{}: {} file(s) marked with the drive they were taken from", DESCRIPTION, marked);
+  }
+
+  /**
+   * @return the number of files marked
+   */
+  int markQuarantinedFiles(RecycleBinDriveMark driveMark) {
+    SessionProvider systemProvider = SessionProvider.createSystemProvider();
+    try {
+      Session session = systemProvider.getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
+      String quarantinePath = "/" + FileDlpConnector.DLP_QUARANTINE_FOLDER;
+      if (!session.itemExists(quarantinePath)) {
+        return 0;
+      }
+      int marked = 0;
+      NodeIterator files = ((Node) session.getItem(quarantinePath)).getNodes();
+      while (files.hasNext()) {
+        Node file = files.nextNode();
+        if (mark(session, file, driveMark)) {
+          marked++;
+        }
+      }
+      return marked;
+    } catch (RepositoryException e) {
+      throw new IllegalStateException("The files in quarantine could not be read: they are not marked", e);
+    } finally {
+      systemProvider.close();
+    }
+  }
+
+  void awaitServerStartup() throws InterruptedException {
+    ServerStartupWaiter.awaitServerStartup(PortalContainer.getInstance(), DESCRIPTION);
+  }
+
+  RecycleBinDriveMark getDriveMark() {
+    return ExoContainerContext.getService(RecycleBinDriveMark.class);
+  }
+
+  private boolean mark(Session session, Node file, RecycleBinDriveMark driveMark) {
+    String path = null;
+    try {
+      path = file.getPath();
+      if (!file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
+        return false;
+      }
+      driveMark.mark(file, file.getProperty(RESTORE_PATH).getString());
+      session.save();
+      return true;
+    } catch (RepositoryException | RuntimeException e) {
+      LOG.warn("{}: the drive the quarantined file {} was taken from could not be recorded", DESCRIPTION, path, e);
+      try {
+        session.refresh(false);
+      } catch (RepositoryException refreshError) {
+        LOG.warn("{}: the pending change of {} could not be discarded", DESCRIPTION, path, refreshError);
+      }
+      return false;
+    }
+  }
+
+}
