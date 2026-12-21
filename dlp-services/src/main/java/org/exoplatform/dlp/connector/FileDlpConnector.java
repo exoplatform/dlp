@@ -168,8 +168,9 @@ public class FileDlpConnector extends DlpServiceConnector {
   }
 
   @Override
-  public void restorePositiveItem(String itemReference) {
+  public boolean restorePositiveItem(String itemReference) {
     ExtendedSession session = null;
+    boolean released = false;
     try {
       long startTime = System.currentTimeMillis();
       session = (ExtendedSession) WCMCoreUtils.getSystemSessionProvider()
@@ -177,7 +178,7 @@ public class FileDlpConnector extends DlpServiceConnector {
       Node node = session.getNodeByIdentifier(itemReference);
       String fileName = node.getName();
       removeMixinForRestoredItemSymlinks(node);
-      restoreFromQuarantine(node.getPath());
+      released = restoreFromQuarantine(node.getPath());
       indexingService.reindex(TYPE, itemReference);
       saveRestoredDlpItem(node.getUUID());
       long endTime = System.currentTimeMillis();
@@ -191,6 +192,7 @@ public class FileDlpConnector extends DlpServiceConnector {
         session.logout();
       }
     }
+    return released;
   }
 
   private boolean isIndexedByEs(String entityId) {
@@ -443,11 +445,16 @@ public class FileDlpConnector extends DlpServiceConnector {
     return path.substring(0, leftBracket);
   }
 
-  private void restoreFromQuarantine(String securityNodePath) throws Exception {
+  /**
+   * @return true once the file is back where it was taken from, its
+   *         quarantine marks cleared or, when they cannot be, logged; false
+   *         when the quarantine cannot be read, nothing moved
+   */
+  private boolean restoreFromQuarantine(String securityNodePath) throws Exception {
 
     Node securityHomeNode = this.getQuarantineHomeNode();
     if (securityHomeNode == null) {
-      return;
+      return false;
     }
     Session restoreSession = securityHomeNode.getSession();
     Node securityNode = (Node) restoreSession.getItem(securityNodePath);
@@ -459,16 +466,26 @@ public class FileDlpConnector extends DlpServiceConnector {
       // Back into the drive it was taken from, the file is no arrival in a
       // space: it keeps its own access (481621).
       driveMark.moveBack(restoreSession, securityNodePath, restorePath);
-      driveMark.unmark(restoreSession.getNodeByUUID(securityNode.getUUID()));
     }
-    // we set the EXO_LAST_MODIFIER to set the updater who validate the document in dlp administration.
-    if(securityNode.hasProperty(NodetypeConstant.EXO_LAST_MODIFIER)){
-      restoreSession.getNodeByUUID(securityNode.getUUID())
-                    .setProperty(NodetypeConstant.EXO_LAST_MODIFIER ,securityNode.getProperty(NodetypeConstant.EXO_LAST_MODIFIER).getString());
+    // The move is saved: the file is back, and a failure clearing its marks
+    // does not undo the release (481664).
+    try {
+      if (driveMark != null) {
+        driveMark.unmark(restoreSession.getNodeByUUID(securityNode.getUUID()));
+      }
+      // we set the EXO_LAST_MODIFIER to set the updater who validate the document in dlp administration.
+      if(securityNode.hasProperty(NodetypeConstant.EXO_LAST_MODIFIER)){
+        restoreSession.getNodeByUUID(securityNode.getUUID())
+                      .setProperty(NodetypeConstant.EXO_LAST_MODIFIER ,securityNode.getProperty(NodetypeConstant.EXO_LAST_MODIFIER).getString());
+      }
+      removeRestorePathInfo(restoreSession, restorePath);
+      securityHomeNode.save();
+      restoreSession.save();
+    } catch (RepositoryException | RuntimeException e) {
+      LOGGER.error("The file {} is back at {}, but its quarantine marks could not be cleared", securityNodePath, restorePath, e);
+      restoreSession.refresh(false);
     }
-    removeRestorePathInfo(restoreSession, restorePath);
-    securityHomeNode.save();
-    restoreSession.save();
+    return true;
   }
 
   /**
