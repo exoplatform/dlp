@@ -155,7 +155,10 @@ public class FileDlpConnectorTest {
     Node link = mock(Node.class);
     when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
     Node clearedLink = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link, clearedLink));
+    Node failingLink = mock(Node.class);
+    when(failingLink.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    doThrow(new RepositoryException("link")).when(failingLink).removeMixin("exo:exoDlpItem");
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link, clearedLink, failingLink));
     when(session.getItem("/Quarantine")).thenReturn(item);
     when(item.getSession()).thenReturn(session);
     when(item.getProperty("exo:restorePath")).thenReturn(property);
@@ -174,6 +177,7 @@ public class FileDlpConnectorTest {
     verify(link, times(1)).save();
     // A link that no longer has the mark is left: removing it again throws (481664).
     verify(clearedLink, never()).removeMixin("exo:exoDlpItem");
+    // A link that cannot be cleared does not undo the release, which is done.
     verify(indexingService, times(1)).reindex("file", "1");
     verify(restoredDlpItemService, times(1)).addRestoredDlpItem(any());
   }
@@ -408,7 +412,11 @@ public class FileDlpConnectorTest {
 
     when(restoredDlpItemService.getRestoredDlpItemByReference(item.getUUID())).thenReturn(null);
     Node link = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    // A link that cannot be marked does not keep the file, then in
+    // quarantine, from being unindexed and given its DLP item.
+    Node failingLink = mock(Node.class);
+    doThrow(new RepositoryException("link")).when(failingLink).addMixin("exo:exoDlpItem");
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link, failingLink));
     when(item.getPath()).thenReturn("/path");
     COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(mock(DlpPositiveItemService.class));
     Property titleProperty = mock(Property.class);
@@ -435,8 +443,8 @@ public class FileDlpConnectorTest {
 
   /**
    * A file whose move into the quarantine fails leaves its links as they
-   * were: a marked link is hidden from its folder's listing, and with no DLP
-   * item saved nothing would ever clear it. Mutant: the links marked before
+   * were: a marked link is hidden from ecms' document listings, and with no
+   * DLP item saved nothing would ever clear it. Mutant: the links marked before
    * the move.
    */
   @Test
