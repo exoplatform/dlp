@@ -397,9 +397,10 @@ public class FileDlpConnector extends DlpServiceConnector {
 
   /**
    * Records the drive the file was taken from, as the Recycle Bin's deletion
-   * records it, for the release's test (481621), in a save of its own: a drive
-   * that cannot be resolved leaves the file with its restore path and no drive,
-   * released as a file quarantined before the drive was recorded.
+   * records it, for the release's test (481621), in a save of its own: when
+   * that drive cannot be recorded, the file keeps its restore path and the mark
+   * it already had, none when it had none, and a file with none is released as
+   * one quarantined before the drive was recorded.
    */
   private void markDrive(Node node, String restorePath) throws RepositoryException {
     RecycleBinDriveMark driveMark = getDriveMark();

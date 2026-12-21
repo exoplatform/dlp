@@ -99,14 +99,27 @@ public class FileDLPActionTest {
    */
   @Test
   public void aNodeAddedInTheQuarantineDoesNotQueueIt() throws Exception {
-    NodeImpl file = file("/" + FileDlpConnector.DLP_QUARANTINE_FOLDER + "/report.txt");
-    InvocationContext context = new InvocationContext();
-    context.put(InvocationContext.EVENT, Event.NODE_ADDED);
-    context.put(InvocationContext.CURRENT_ITEM, file);
-
-    action.execute(context);
+    action.execute(nodeAdded("/" + FileDlpConnector.DLP_QUARANTINE_FOLDER + "/report.txt"));
 
     verify(queueDlpService, never()).addToQueue(FileDlpConnector.TYPE, "file-id");
+  }
+
+  /**
+   * The same node added in a drive queues it, as any other. Mutant: every
+   * added node taken as quarantined (nothing is queued).
+   */
+  @Test
+  public void aNodeAddedInADriveQueuesIt() throws Exception {
+    action.execute(nodeAdded("/Groups/spaces/team/Documents/report.txt"));
+
+    verify(queueDlpService).addToQueue(FileDlpConnector.TYPE, "file-id");
+  }
+
+  private InvocationContext nodeAdded(String filePath) throws Exception {
+    InvocationContext context = new InvocationContext();
+    context.put(InvocationContext.EVENT, Event.NODE_ADDED);
+    context.put(InvocationContext.CURRENT_ITEM, file(filePath));
+    return context;
   }
 
   private InvocationContext propertyAdded(String filePath) throws Exception {
