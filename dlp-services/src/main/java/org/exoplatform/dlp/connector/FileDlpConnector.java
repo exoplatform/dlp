@@ -177,8 +177,18 @@ public class FileDlpConnector extends DlpServiceConnector {
                                               .getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
       Node node = session.getNodeByIdentifier(itemReference);
       String fileName = node.getName();
-      removeMixinForRestoredItemSymlinks(node);
       released = restoreFromQuarantine(node.getPath());
+      if (!released) {
+        LOGGER.warn("The quarantine could not be read: the file {} is not released", fileName);
+        return false;
+      }
+      // Its links are cleared once it is back, so a failed release leaves
+      // them for the next one (481664).
+      try {
+        removeMixinForRestoredItemSymlinks(node);
+      } catch (Exception e) {
+        LOGGER.error("The links to the released file {} keep their quarantine mark", fileName, e);
+      }
       indexingService.reindex(TYPE, itemReference);
       saveRestoredDlpItem(node.getUUID());
       long endTime = System.currentTimeMillis();
@@ -553,8 +563,10 @@ public class FileDlpConnector extends DlpServiceConnector {
     List<Node> itemLinks = linkManager.getAllLinks(node, NodetypeConstant.EXO_SYMLINK, WCMCoreUtils.getSystemSessionProvider());
     if (itemLinks != null && !itemLinks.isEmpty()) {
       for (Node nodeLink : itemLinks) {
-        nodeLink.removeMixin(EXO_DLP_ITEM_MIXIN);
-        nodeLink.save();
+        if (nodeLink.isNodeType(EXO_DLP_ITEM_MIXIN)) {
+          nodeLink.removeMixin(EXO_DLP_ITEM_MIXIN);
+          nodeLink.save();
+        }
       }
     }
   }

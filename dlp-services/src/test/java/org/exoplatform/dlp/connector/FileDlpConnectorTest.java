@@ -153,7 +153,9 @@ public class FileDlpConnectorTest {
     when(session.getNodeByIdentifier("1")).thenReturn(item);
     when(item.getName()).thenReturn("fileName");
     Node link = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    Node clearedLink = mock(Node.class);
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link, clearedLink));
     when(session.getItem("/Quarantine")).thenReturn(item);
     when(item.getSession()).thenReturn(session);
     when(item.getProperty("exo:restorePath")).thenReturn(property);
@@ -170,13 +172,16 @@ public class FileDlpConnectorTest {
     verify(workspace, times(1)).move("path", "restorePath");
     verify(link, times(1)).removeMixin("exo:exoDlpItem");
     verify(link, times(1)).save();
+    // A link that no longer has the mark is left: removing it again throws (481664).
+    verify(clearedLink, never()).removeMixin("exo:exoDlpItem");
     verify(indexingService, times(1)).reindex("file", "1");
     verify(restoredDlpItemService, times(1)).addRestoredDlpItem(any());
   }
 
   /**
    * A release whose move fails says so, so that its item is kept for another
-   * release (481664). Mutant: the release reported as done before its move.
+   * release, its links keeping their mark for it (481664). Mutants: the
+   * release reported as done before its move; the links cleared before it.
    */
   @Test
   public void aReleaseWhoseMoveFailsReportsIt() throws Exception {
@@ -199,15 +204,21 @@ public class FileDlpConnectorTest {
     when(session.getItem("path")).thenReturn(item);
     when(session.getWorkspace()).thenReturn(workspace);
     doThrow(new RepositoryException("move")).when(workspace).move("path", "restorePath");
+    Node link = mock(Node.class);
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
 
     assertFalse(fileDlpConnector.restorePositiveItem("1"));
     verify(indexingService, never()).reindex("file", "1");
+    // Its links keep their mark for the next release.
+    verify(link, never()).removeMixin("exo:exoDlpItem");
   }
 
   /**
    * A release that cannot read the quarantine moves nothing and says so, so
-   * that its item is kept (481664). Mutant: that early return reported as a
-   * release (the item deleted, the file left in the quarantine).
+   * that its item is kept, and runs nothing a release runs: its links keep
+   * their mark, the file is not indexed or recorded as restored (481664).
+   * Mutants: that early return reported as a release (the item deleted, the
+   * file left in the quarantine); the success path run anyway.
    */
   @Test
   public void aReleaseThatCannotReadTheQuarantineReportsIt() throws Exception {
@@ -222,9 +233,14 @@ public class FileDlpConnectorTest {
     when(item.getName()).thenReturn("fileName");
     when(item.getPath()).thenReturn("path");
     when(session.getItem("/Quarantine")).thenThrow(new PathNotFoundException("/Quarantine"));
+    Node link = mock(Node.class);
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
 
     assertFalse(fileDlpConnector.restorePositiveItem("1"));
     verify(session, never()).getWorkspace();
+    verify(link, never()).removeMixin("exo:exoDlpItem");
+    verify(indexingService, never()).reindex("file", "1");
+    verify(restoredDlpItemService, never()).addRestoredDlpItem(any());
   }
 
   /**
