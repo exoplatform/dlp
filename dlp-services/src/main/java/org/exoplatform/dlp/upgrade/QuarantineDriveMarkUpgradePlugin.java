@@ -137,7 +137,11 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
 
   /**
    * Reads the file again at its turn, in a session of its own: a file
-   * released since the listing is left as it is.
+   * released since the listing, or gone, is left as it is. A release that runs
+   * after this read and before the file's unindex still gets that unindex,
+   * queued after the release's own index operations: the released file then
+   * stays out of the file index until it next changes, the indexing batch
+   * dropping the updates of an entity it deletes.
    *
    * @return true when the file then records the drive it was taken from
    */

@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 import java.util.Iterator;
 import java.util.List;
 
+import javax.jcr.ItemNotFoundException;
 import javax.jcr.Node;
 import javax.jcr.NodeIterator;
 import javax.jcr.Property;
@@ -177,6 +178,29 @@ public class QuarantineDriveMarkUpgradePluginTest {
     assertEquals(0, plugin.markQuarantinedFiles(driveMark));
 
     verifyNoInteractions(driveMark, indexingService);
+  }
+
+  /**
+   * A file gone since the listing, and one whose read fails, are left while
+   * the run goes on: the next file is still marked. Mutants: the gone file's
+   * read failure ending the run; a failure other than a repository one ending
+   * it.
+   */
+  @Test
+  public void aFileGoneOrUnreadableAtItsTurnDoesNotStopTheOthers() throws Exception {
+    Node gone = file("gone.txt", TAKEN_FROM, false);
+    Node unreadable = file("unreadable.txt", TAKEN_FROM, false);
+    Node next = file("next.txt", "/Groups/spaces/team/Documents/next.txt", false);
+    when(next.hasProperty("exo:recycleBinOwner")).thenReturn(false, true);
+    quarantineHolds(gone, unreadable, next);
+    when(session.getNodeByIdentifier("id-gone.txt")).thenThrow(new ItemNotFoundException("gone"));
+    when(session.getNodeByIdentifier("id-unreadable.txt")).thenThrow(new IllegalStateException("unreadable"));
+
+    assertEquals(1, plugin.markQuarantinedFiles(driveMark));
+
+    verify(driveMark).mark(next, "/Groups/spaces/team/Documents/next.txt");
+    verify(indexingService, never()).unindex("file", "id-gone.txt");
+    verify(indexingService, never()).unindex("file", "id-unreadable.txt");
   }
 
   /**
