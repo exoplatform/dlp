@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import javax.jcr.RepositoryException;
 import javax.jcr.observation.Event;
 
 import org.apache.commons.chain.Context;
@@ -78,7 +79,7 @@ public class FileDLPAction implements AdvancedAction {
     switch (eventType) {
     case Event.NODE_ADDED:
       node = (NodeImpl) context.get(InvocationContext.CURRENT_ITEM);
-      if (node != null && !trashService.isInTrash(node)) {
+      if (node != null && !trashService.isInTrash(node) && !isQuarantined(node)) {
         if (node.isNodeType(NodetypeConstant.NT_RESOURCE)) {
           node = node.getParent();
         }
@@ -91,7 +92,7 @@ public class FileDLPAction implements AdvancedAction {
       PropertyImpl property = (PropertyImpl) context.get(InvocationContext.CURRENT_ITEM);
       if (property != null && !excludedPropertyNames.contains(property.getName())) {
         node = property.getParent();
-        if (node != null && !trashService.isInTrash(node)) {
+        if (node != null && !trashService.isInTrash(node) && !isQuarantined(node)) {
           if (node.isNodeType(NodetypeConstant.NT_RESOURCE)) {
             node = node.getParent();
           }
@@ -109,5 +110,14 @@ public class FileDLPAction implements AdvancedAction {
   @Override
   public void onError(Exception e, Context context) throws AdvancedActionException {
     LOGGER.error("Error while validating file", e);
+  }
+
+  /**
+   * A node of the quarantine is out of every drive and out of the index:
+   * nothing written on it while it is there, such as the marks its release
+   * reads, is scanned, which would keep it in the queue until its release.
+   */
+  private boolean isQuarantined(NodeImpl node) throws RepositoryException {
+    return node.getPath().startsWith("/" + FileDlpConnector.DLP_QUARANTINE_FOLDER + "/");
   }
 }

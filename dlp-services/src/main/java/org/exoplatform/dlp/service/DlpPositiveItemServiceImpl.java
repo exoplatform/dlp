@@ -105,12 +105,19 @@ public class DlpPositiveItemServiceImpl implements DlpPositiveItemService {
   public void restoreDlpPositiveItem(Long itemId) {
     try {
       DlpPositiveItemEntity dlpPositiveItemEntity = dlpPositiveItemDAO.find(itemId);
-      if (dlpPositiveItemEntity != null) {
-        dlpPositiveItemDAO.delete(dlpPositiveItemEntity);
-        listenerService.broadcast(new Event("dlp.listener.event.restore.item", null, dlpPositiveItemEntity));
-      } else {
+      if (dlpPositiveItemEntity == null) {
         LOG.warn("The DlpItem's {} not found.", itemId);
+        return;
       }
+      DlpServiceConnector connector = dlpOperationProcessor.getConnectors().get(dlpPositiveItemEntity.getType());
+      // The item goes once its release succeeded: a failed release leaves it
+      // to be released again (481664).
+      if (connector == null || !connector.restorePositiveItem(dlpPositiveItemEntity.getReference())) {
+        LOG.warn("The DlpItem {} was not released: it is kept for another release", itemId);
+        return;
+      }
+      dlpPositiveItemDAO.delete(dlpPositiveItemEntity);
+      listenerService.broadcast(new Event("dlp.listener.event.restore.item", null, dlpPositiveItemEntity));
     } catch (Exception e) {
       LOG.error("Error when broadcasting restore file event", e);
     }

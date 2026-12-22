@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.exoplatform.commons.search.index.IndexingService;
 import org.exoplatform.commons.utils.CommonsUtils;
+import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.dlp.domain.DlpPositiveItemEntity;
 import org.exoplatform.dlp.domain.RestoredDlpItemEntity;
@@ -34,6 +35,7 @@ import org.exoplatform.dlp.service.RestoredDlpItemService;
 import org.exoplatform.ecms.legacy.search.data.SearchContext;
 import org.exoplatform.ecms.legacy.search.data.SearchResult;
 import org.exoplatform.services.cms.documents.TrashService;
+import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.cms.impl.Utils;
 import org.exoplatform.services.cms.link.LinkManager;
 import org.exoplatform.services.jcr.RepositoryService;
@@ -166,16 +168,35 @@ public class FileDlpConnector extends DlpServiceConnector {
   }
 
   @Override
-  public void restorePositiveItem(String itemReference) {
+  public boolean restorePositiveItem(String itemReference) {
     ExtendedSession session = null;
+    boolean released = false;
     try {
       long startTime = System.currentTimeMillis();
       session = (ExtendedSession) WCMCoreUtils.getSystemSessionProvider()
                                               .getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
       Node node = session.getNodeByIdentifier(itemReference);
       String fileName = node.getName();
-      removeMixinForRestoredItemSymlinks(node);
-      restoreFromQuarantine(node.getPath());
+      try {
+        released = restoreFromQuarantine(node.getPath());
+      } finally {
+        // A release that did not happen leaves the file in quarantine, out of
+        // the index; a file a release already brought back keeps its index.
+        if (!released && isInQuarantine(session, itemReference)) {
+          indexingService.unindex(TYPE, itemReference);
+        }
+      }
+      if (!released) {
+        LOGGER.warn("The quarantine could not be read: the file {} is not released", fileName);
+        return false;
+      }
+      // Its links are cleared once it is back, so a failed release leaves
+      // them for the next one (481664).
+      try {
+        removeMixinForRestoredItemSymlinks(node);
+      } catch (Exception e) {
+        LOGGER.error("The links to the released file {} keep their quarantine mark", fileName, e);
+      }
       indexingService.reindex(TYPE, itemReference);
       saveRestoredDlpItem(node.getUUID());
       long endTime = System.currentTimeMillis();
@@ -188,6 +209,20 @@ public class FileDlpConnector extends DlpServiceConnector {
       if (session != null) {
         session.logout();
       }
+    }
+    return released;
+  }
+
+  /**
+   * @return whether the file is read in the quarantine, true when it cannot be
+   *         read: a file that may still be quarantined is kept out of the index
+   */
+  private boolean isInQuarantine(ExtendedSession session, String itemReference) {
+    try {
+      return session.getNodeByIdentifier(itemReference).getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/");
+    } catch (RepositoryException | RuntimeException e) {
+      LOGGER.warn("Whether the file {} is still in quarantine could not be read: it is taken out of the index", itemReference, e);
+      return true;
     }
   }
 
@@ -238,11 +273,22 @@ public class FileDlpConnector extends DlpServiceConnector {
       if (!node.getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/")
           && (restoredDlpItem == null || getNodeLastModifiedDate(node) > restoredDlpItem.getDetectionDate())) {
         LOGGER.debug("Item {} is put in DLP quarantine", entityId);
-        addMixinForRestoredItemSymlinks(node);
         workspace.move(node.getPath(), "/" + DLP_QUARANTINE_FOLDER + "/" + fileName);
-        indexingService.unindex(TYPE, entityId);
-        saveDlpPositiveItem(node, searchResults);
-        addRestorePathInfo(node.getName(), restorePath);
+        try {
+          // Its links are marked once it is in quarantine: a move that fails
+          // leaves them as they were, and a failure marking them does not keep
+          // the file from its DLP item.
+          try {
+            addMixinForRestoredItemSymlinks(node);
+          } catch (Exception e) {
+            LOGGER.error("The links to the quarantined file {} could not be marked", fileName, e);
+          }
+          saveDlpPositiveItem(node, searchResults);
+          addRestorePathInfo(node.getName(), restorePath);
+        } finally {
+          // Queued last, after every write to the quarantined file.
+          indexingService.unindex(TYPE, entityId);
+        }
         long endTime = System.currentTimeMillis();
         long totalTime = endTime - startTime;
         LOGGER.info("service={} operation={} parameters=\"fileName:{}\" status=ok "
@@ -389,6 +435,30 @@ public class FileDlpConnector extends DlpServiceConnector {
       node.addMixin(EXO_RESTORE_LOCATION);
       node.setProperty(RESTORE_PATH, restorePath);
       node.save();
+      markDrive(node, restorePath);
+    }
+  }
+
+  /**
+   * Records the drive the file was taken from, as the Recycle Bin's deletion
+   * records it, for the release's test (481621), in a save of its own: when
+   * that drive cannot be recorded, the file keeps its restore path and the mark
+   * it already had, none when it had none, and a file with none is released as
+   * one quarantined before the drive was recorded.
+   */
+  private void markDrive(Node node, String restorePath) throws RepositoryException {
+    RecycleBinDriveMark driveMark = getDriveMark();
+    if (driveMark == null) {
+      return;
+    }
+    try {
+      driveMark.mark(node, restorePath);
+      node.save();
+    } catch (RepositoryException | RuntimeException e) {
+      LOGGER.warn("The drive the quarantined file {} was taken from could not be recorded: released to a space's drive, it will take the space's access",
+                  restorePath,
+                  e);
+      node.refresh(false);
     }
   }
 
@@ -417,24 +487,54 @@ public class FileDlpConnector extends DlpServiceConnector {
     return path.substring(0, leftBracket);
   }
 
-  private void restoreFromQuarantine(String securityNodePath) throws Exception {
+  /**
+   * @return true once the file is back where it was taken from, its
+   *         quarantine marks cleared or, when they cannot be, logged; false
+   *         when the quarantine cannot be read, nothing moved
+   */
+  private boolean restoreFromQuarantine(String securityNodePath) throws Exception {
 
     Node securityHomeNode = this.getQuarantineHomeNode();
     if (securityHomeNode == null) {
-      return;
+      return false;
     }
     Session restoreSession = securityHomeNode.getSession();
     Node securityNode = (Node) restoreSession.getItem(securityNodePath);
     String restorePath = securityNode.getProperty(RESTORE_PATH).getString();
-    restoreSession.getWorkspace().move(securityNodePath, restorePath);
-    // we set the EXO_LAST_MODIFIER to set the updater who validate the document in dlp administration.
-    if(securityNode.hasProperty(NodetypeConstant.EXO_LAST_MODIFIER)){
-      restoreSession.getNodeByUUID(securityNode.getUUID())
-                    .setProperty(NodetypeConstant.EXO_LAST_MODIFIER ,securityNode.getProperty(NodetypeConstant.EXO_LAST_MODIFIER).getString());
+    RecycleBinDriveMark driveMark = getDriveMark();
+    if (driveMark == null) {
+      restoreSession.getWorkspace().move(securityNodePath, restorePath);
+    } else {
+      // Back into the drive it was taken from, the file is no arrival in a
+      // space: it keeps its own access (481621).
+      driveMark.moveBack(restoreSession, securityNodePath, restorePath);
     }
-    removeRestorePathInfo(restoreSession, restorePath);
-    securityHomeNode.save();
-    restoreSession.save();
+    // The move is saved: the file is back, and a failure clearing its marks
+    // does not undo the release (481664).
+    try {
+      if (driveMark != null) {
+        driveMark.unmark(restoreSession.getNodeByUUID(securityNode.getUUID()));
+      }
+      // we set the EXO_LAST_MODIFIER to set the updater who validate the document in dlp administration.
+      if(securityNode.hasProperty(NodetypeConstant.EXO_LAST_MODIFIER)){
+        restoreSession.getNodeByUUID(securityNode.getUUID())
+                      .setProperty(NodetypeConstant.EXO_LAST_MODIFIER ,securityNode.getProperty(NodetypeConstant.EXO_LAST_MODIFIER).getString());
+      }
+      removeRestorePathInfo(restoreSession, restorePath);
+      securityHomeNode.save();
+      restoreSession.save();
+    } catch (RepositoryException | RuntimeException e) {
+      LOGGER.error("The file {} is back at {}, but its quarantine marks could not be cleared", securityNodePath, restorePath, e);
+      restoreSession.refresh(false);
+    }
+    return true;
+  }
+
+  /**
+   * @return the Recycle Bin's drive mark, null when no addon registers one
+   */
+  RecycleBinDriveMark getDriveMark() {
+    return ExoContainerContext.getService(RecycleBinDriveMark.class);
   }
 
   private void removeRestorePathInfo(Session session, String restorePath) throws Exception {
@@ -485,8 +585,13 @@ public class FileDlpConnector extends DlpServiceConnector {
     List<Node> itemLinks = linkManager.getAllLinks(node, NodetypeConstant.EXO_SYMLINK, WCMCoreUtils.getSystemSessionProvider());
     if (itemLinks != null && !itemLinks.isEmpty()) {
       for (Node nodeLink : itemLinks) {
-        nodeLink.addMixin(EXO_DLP_ITEM_MIXIN);
-        nodeLink.save();
+        // A link that cannot be marked leaves the others marked.
+        try {
+          nodeLink.addMixin(EXO_DLP_ITEM_MIXIN);
+          nodeLink.save();
+        } catch (RepositoryException | RuntimeException e) {
+          LOGGER.error("A link to the quarantined file {} could not be marked", node.getName(), e);
+        }
       }
     }
   }
@@ -495,8 +600,15 @@ public class FileDlpConnector extends DlpServiceConnector {
     List<Node> itemLinks = linkManager.getAllLinks(node, NodetypeConstant.EXO_SYMLINK, WCMCoreUtils.getSystemSessionProvider());
     if (itemLinks != null && !itemLinks.isEmpty()) {
       for (Node nodeLink : itemLinks) {
-        nodeLink.removeMixin(EXO_DLP_ITEM_MIXIN);
-        nodeLink.save();
+        // A link that cannot be cleared leaves the others cleared.
+        try {
+          if (nodeLink.isNodeType(EXO_DLP_ITEM_MIXIN)) {
+            nodeLink.removeMixin(EXO_DLP_ITEM_MIXIN);
+            nodeLink.save();
+          }
+        } catch (RepositoryException | RuntimeException e) {
+          LOGGER.error("A link to the released file {} could not be cleared", node.getName(), e);
+        }
       }
     }
   }

@@ -78,5 +78,12 @@ public abstract class DlpServiceConnector extends BaseComponentPlugin {
 
   public abstract boolean checkExternal(String userId);
 
-  public abstract void restorePositiveItem(String itemReference);
+  /**
+   * Releases an item back to where it was taken from.
+   *
+   * @param itemReference the item's reference
+   * @return true once the item is back; false when the release failed, which
+   *         the connector logs
+   */
+  public abstract boolean restorePositiveItem(String itemReference);
 }
