@@ -226,6 +226,47 @@ public class FileDlpConnectorTest {
   }
 
   /**
+   * A failed release whose file cannot be read again keeps it out of the index,
+   * since it may still be quarantined, whether the read fails on the
+   * repository or otherwise. Mutants: that read's failure taken as a file out
+   * of the quarantine; a failure other than a repository one not caught.
+   */
+  @Test
+  public void aFailedReleaseWhoseFileCannotBeReadAgainUnindexesIt() throws Exception {
+    failedReleaseWhoseSecondReadThrows(new RepositoryException("read"));
+  }
+
+  @Test
+  public void aFailedReleaseWhoseFileReadAgainFailsOtherwiseUnindexesIt() throws Exception {
+    failedReleaseWhoseSecondReadThrows(new IllegalStateException("read"));
+  }
+
+  private void failedReleaseWhoseSecondReadThrows(Exception readFailure) throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Property property = mock(Property.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item).thenThrow(readFailure);
+    when(item.getName()).thenReturn("fileName");
+    when(session.getItem("/Quarantine")).thenReturn(item);
+    when(item.getSession()).thenReturn(session);
+    when(item.getProperty("exo:restorePath")).thenReturn(property);
+    when(property.getString()).thenReturn("restorePath");
+    when(item.getPath()).thenReturn("/Quarantine/fileName");
+    when(session.getItem("/Quarantine/fileName")).thenReturn(item);
+    when(session.getWorkspace()).thenReturn(workspace);
+    doThrow(new RepositoryException("move")).when(workspace).move("/Quarantine/fileName", "restorePath");
+
+    assertFalse(fileDlpConnector.restorePositiveItem("1"));
+    verify(indexingService).unindex("file", "1");
+  }
+
+  /**
    * A release run again for a file an earlier release already brought back
    * finds no restore path and fails, and leaves that file's index as it is.
    * Mutant: the unindex on every failed release (the released file dropped
