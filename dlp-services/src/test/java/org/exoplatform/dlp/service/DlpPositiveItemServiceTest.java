@@ -2,8 +2,13 @@ package org.exoplatform.dlp.service;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Calendar;
@@ -13,6 +18,8 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
@@ -27,6 +34,7 @@ import org.exoplatform.dlp.dao.DlpPositiveItemDAO;
 import org.exoplatform.dlp.domain.DlpPositiveItemEntity;
 import org.exoplatform.dlp.dto.DlpPositiveItem;
 import org.exoplatform.dlp.processor.impl.DlpOperationProcessorImpl;
+import org.exoplatform.services.listener.Event;
 import org.exoplatform.services.listener.ListenerService;
 import org.exoplatform.services.organization.OrganizationService;
 import org.exoplatform.services.organization.UserHandler;
@@ -177,5 +185,54 @@ public class DlpPositiveItemServiceTest {
 
     // then
     assertEquals(2, size.intValue());
+  }
+
+  /**
+   * A release that fails keeps the item, to be released again, and tells no
+   * listener (481664). Mutant: the item deleted whatever the release returns.
+   */
+  @Test
+  public void aFailedReleaseKeepsTheItemForAnotherRelease() throws Exception {
+    DlpPositiveItemEntity item = createFileItem("failed-release");
+    dlpOperationProcessor.addConnector(dlpServiceConnector);
+    when(dlpServiceConnector.restorePositiveItem("failed-release")).thenReturn(false);
+
+    dlpPositiveItemService.restoreDlpPositiveItem(item.getId());
+
+    assertNotNull(dlpPositiveItemDAO.find(item.getId()));
+    verify(listenerService, never()).broadcast(any(Event.class));
+  }
+
+  /**
+   * A release that succeeds deletes the item, then tells the listeners, the
+   * release coming first. Mutants: the item deleted before the release; the
+   * release's outcome read the other way (nothing deleted).
+   */
+  @Test
+  @SuppressWarnings({ "rawtypes", "unchecked" })
+  public void aReleasedItemIsDeletedThenTheListenersAreTold() throws Exception {
+    DlpPositiveItemEntity item = createFileItem("released");
+    dlpOperationProcessor.addConnector(dlpServiceConnector);
+    when(dlpServiceConnector.restorePositiveItem("released")).thenReturn(true);
+
+    dlpPositiveItemService.restoreDlpPositiveItem(item.getId());
+
+    assertNull(dlpPositiveItemDAO.find(item.getId()));
+    InOrder inOrder = inOrder(dlpServiceConnector, listenerService);
+    inOrder.verify(dlpServiceConnector).restorePositiveItem("released");
+    ArgumentCaptor<Event> event = ArgumentCaptor.forClass(Event.class);
+    inOrder.verify(listenerService).broadcast(event.capture());
+    assertEquals("dlp.listener.event.restore.item", event.getValue().getEventName());
+  }
+
+  private DlpPositiveItemEntity createFileItem(String reference) {
+    DlpPositiveItemEntity item = new DlpPositiveItemEntity();
+    item.setType("file");
+    item.setTitle("file");
+    item.setReference(reference);
+    item.setDetectionDate(Calendar.getInstance());
+    item.setAuthor("root");
+    item.setKeywords("secret");
+    return dlpPositiveItemDAO.create(item);
   }
 }

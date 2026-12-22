@@ -11,6 +11,7 @@ import org.exoplatform.dlp.service.DlpPositiveItemService;
 import org.exoplatform.dlp.service.RestoredDlpItemService;
 import org.exoplatform.ecms.legacy.search.data.SearchResult;
 import org.exoplatform.services.cms.documents.TrashService;
+import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.cms.impl.Utils;
 import org.exoplatform.services.cms.link.LinkManager;
 import org.exoplatform.services.jcr.RepositoryService;
@@ -25,6 +26,7 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.MockitoJUnitRunner;
@@ -39,6 +41,8 @@ import static org.mockito.Mockito.*;
 
 @RunWith(MockitoJUnitRunner.class)
 public class FileDlpConnectorTest {
+
+  private static final String                            QUARANTINED_FROM      = "/Groups/spaces/space/Documents/fileName";
 
   private static final MockedStatic<ExoContainerContext> EXO_CONTAINER_CONTEXT = mockStatic(ExoContainerContext.class);
 
@@ -149,7 +153,12 @@ public class FileDlpConnectorTest {
     when(session.getNodeByIdentifier("1")).thenReturn(item);
     when(item.getName()).thenReturn("fileName");
     Node link = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    Node clearedLink = mock(Node.class);
+    Node failingLink = mock(Node.class);
+    when(failingLink.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    doThrow(new RepositoryException("link")).when(failingLink).removeMixin("exo:exoDlpItem");
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(failingLink, link, clearedLink));
     when(session.getItem("/Quarantine")).thenReturn(item);
     when(item.getSession()).thenReturn(session);
     when(item.getProperty("exo:restorePath")).thenReturn(property);
@@ -161,13 +170,297 @@ public class FileDlpConnectorTest {
 
     when(item.getParent()).thenReturn(parent);
     when(parent.getNodes(item.getName())).thenReturn(nodeIterator);
-    fileDlpConnector.restorePositiveItem("1");
+    assertTrue(fileDlpConnector.restorePositiveItem("1"));
 
     verify(workspace, times(1)).move("path", "restorePath");
+    // A link that cannot be cleared leaves the links after it cleared.
     verify(link, times(1)).removeMixin("exo:exoDlpItem");
     verify(link, times(1)).save();
+    // A link that no longer has the mark is left: removing it again throws (481664).
+    verify(clearedLink, never()).removeMixin("exo:exoDlpItem");
+    // A link that cannot be cleared does not undo the release, which is done.
     verify(indexingService, times(1)).reindex("file", "1");
+    // A released file is not taken out of the index. Mutant: the unindex on
+    // every release.
+    verify(indexingService, never()).unindex("file", "1");
     verify(restoredDlpItemService, times(1)).addRestoredDlpItem(any());
+  }
+
+  /**
+   * A release whose move fails says so, so that its item is kept for another
+   * release, its links keeping their mark for it (481664), and the file stays
+   * out of the index. Mutants: the release reported as done before its move;
+   * the links cleared before it; no unindex on a failed release.
+   */
+  @Test
+  public void aReleaseWhoseMoveFailsReportsIt() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Property property = mock(Property.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(session.getItem("/Quarantine")).thenReturn(item);
+    when(item.getSession()).thenReturn(session);
+    when(item.getProperty("exo:restorePath")).thenReturn(property);
+    when(property.getString()).thenReturn("restorePath");
+    when(item.getPath()).thenReturn("/Quarantine/fileName");
+    when(session.getItem("/Quarantine/fileName")).thenReturn(item);
+    when(session.getWorkspace()).thenReturn(workspace);
+    doThrow(new RepositoryException("move")).when(workspace).move("/Quarantine/fileName", "restorePath");
+    Node link = mock(Node.class);
+    // Read only by a release that clears the links before its move.
+    lenient().when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    lenient().when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+
+    assertFalse(fileDlpConnector.restorePositiveItem("1"));
+    verify(indexingService, never()).reindex("file", "1");
+    verify(indexingService).unindex("file", "1");
+    // Its links keep their mark for the next release.
+    verify(link, never()).removeMixin("exo:exoDlpItem");
+  }
+
+  /**
+   * A failed release whose file cannot be read again keeps it out of the index,
+   * since it may still be quarantined, whether the read fails on the
+   * repository or otherwise. Mutants: that read's failure taken as a file out
+   * of the quarantine; a failure other than a repository one not caught.
+   */
+  @Test
+  public void aFailedReleaseWhoseFileCannotBeReadAgainUnindexesIt() throws Exception {
+    failedReleaseWhoseSecondReadThrows(new RepositoryException("read"));
+  }
+
+  @Test
+  public void aFailedReleaseWhoseFileReadAgainFailsOtherwiseUnindexesIt() throws Exception {
+    failedReleaseWhoseSecondReadThrows(new IllegalStateException("read"));
+  }
+
+  private void failedReleaseWhoseSecondReadThrows(Exception readFailure) throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Property property = mock(Property.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item).thenThrow(readFailure);
+    when(item.getName()).thenReturn("fileName");
+    when(session.getItem("/Quarantine")).thenReturn(item);
+    when(item.getSession()).thenReturn(session);
+    when(item.getProperty("exo:restorePath")).thenReturn(property);
+    when(property.getString()).thenReturn("restorePath");
+    when(item.getPath()).thenReturn("/Quarantine/fileName");
+    when(session.getItem("/Quarantine/fileName")).thenReturn(item);
+    when(session.getWorkspace()).thenReturn(workspace);
+    doThrow(new RepositoryException("move")).when(workspace).move("/Quarantine/fileName", "restorePath");
+
+    assertFalse(fileDlpConnector.restorePositiveItem("1"));
+    verify(indexingService).unindex("file", "1");
+  }
+
+  /**
+   * A release run again for a file an earlier release already brought back
+   * finds no restore path and fails, and leaves that file's index as it is.
+   * Mutant: the unindex on every failed release (the released file dropped
+   * from the index).
+   */
+  @Test
+  public void aReleaseRunAgainForAReleasedFileLeavesItsIndex() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("/Groups/spaces/team/Documents/fileName");
+    Node quarantine = mock(Node.class);
+    when(quarantine.getSession()).thenReturn(session);
+    when(session.getItem("/Quarantine")).thenReturn(quarantine);
+    when(session.getItem("/Groups/spaces/team/Documents/fileName")).thenReturn(item);
+    when(item.getProperty("exo:restorePath")).thenThrow(new PathNotFoundException("exo:restorePath"));
+
+    assertFalse(fileDlpConnector.restorePositiveItem("1"));
+    verify(indexingService, never()).unindex("file", "1");
+    verify(indexingService, never()).reindex("file", "1");
+  }
+
+  /**
+   * A release that cannot read the quarantine moves nothing and says so, so
+   * that its item is kept, and runs nothing a release runs: its links keep
+   * their mark, the file is not indexed or recorded as restored (481664).
+   * Mutants: that early return reported as a release (the item deleted, the
+   * file left in the quarantine); the success path run anyway.
+   */
+  @Test
+  public void aReleaseThatCannotReadTheQuarantineReportsIt() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("path");
+    when(session.getItem("/Quarantine")).thenThrow(new PathNotFoundException("/Quarantine"));
+    Node link = mock(Node.class);
+    // Read only by a release that clears the links before its move.
+    lenient().when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
+    lenient().when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+
+    assertFalse(fileDlpConnector.restorePositiveItem("1"));
+    verify(session, never()).getWorkspace();
+    verify(link, never()).removeMixin("exo:exoDlpItem");
+    verify(indexingService, never()).reindex("file", "1");
+    verify(restoredDlpItemService, never()).addRestoredDlpItem(any());
+  }
+
+  /**
+   * A release whose move is saved stays a release when its quarantine marks
+   * cannot be cleared after it: the file is back, so its item goes (481664).
+   * Mutant: a failure after the move reported as a failed release (the item
+   * kept for a file no longer in the quarantine).
+   */
+  @Test
+  public void aReleaseWhoseMarksCannotBeClearedIsStillAReleaseThatHappened() throws Exception {
+    RecycleBinDriveMark driveMark = mock(RecycleBinDriveMark.class);
+    EXO_CONTAINER_CONTEXT.when(() -> ExoContainerContext.getService(RecycleBinDriveMark.class)).thenReturn(driveMark);
+    try {
+      ManageableRepository repository = mock(ManageableRepository.class);
+      when(repositoryService.getCurrentRepository()).thenReturn(repository);
+      ExtendedSession session = mock(ExtendedSession.class);
+      SessionProvider sessionProvider = mock(SessionProvider.class);
+      WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+      when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+      Node item = mock(Node.class);
+      Property property = mock(Property.class);
+      when(session.getNodeByIdentifier("1")).thenReturn(item);
+      when(item.getName()).thenReturn("fileName");
+      when(item.getUUID()).thenReturn("123");
+      when(session.getItem("/Quarantine")).thenReturn(item);
+      when(item.getSession()).thenReturn(session);
+      when(item.getProperty("exo:restorePath")).thenReturn(property);
+      when(property.getString()).thenReturn("restorePath");
+      when(item.getPath()).thenReturn("path");
+      when(session.getItem("path")).thenReturn(item);
+      when(session.getNodeByUUID("123")).thenThrow(new RepositoryException("unmark"));
+
+      assertTrue(fileDlpConnector.restorePositiveItem("1"));
+
+      verify(driveMark).moveBack(session, "path", "restorePath");
+      verify(session).refresh(false);
+      verify(indexingService).reindex("file", "1");
+    } finally {
+      EXO_CONTAINER_CONTEXT.reset();
+    }
+  }
+
+  /**
+   * A released file goes back through the Recycle Bin's drive mark when one is
+   * registered, which tells the move listener whether it is back in the drive
+   * it was taken from, and loses the mark the quarantine gave it once it is
+   * back, the mark being what that test reads; with none, the plain move of
+   * {@link #restorePositiveItem()}. Mutant: the mark taken off before the
+   * move (the file arrives).
+   */
+  @Test
+  public void aReleasedFileGoesBackThroughTheDriveMarkAndLosesTheMark() throws Exception {
+    RecycleBinDriveMark driveMark = mock(RecycleBinDriveMark.class);
+    EXO_CONTAINER_CONTEXT.when(() -> ExoContainerContext.getService(RecycleBinDriveMark.class)).thenReturn(driveMark);
+    try {
+      ManageableRepository repository = mock(ManageableRepository.class);
+      when(repositoryService.getCurrentRepository()).thenReturn(repository);
+      ExtendedSession session = mock(ExtendedSession.class);
+      SessionProvider sessionProvider = mock(SessionProvider.class);
+      WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+      when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+      Node item = mock(Node.class);
+      Property property = mock(Property.class);
+      Node parent = mock(Node.class);
+      Node released = mock(Node.class);
+      when(session.getNodeByIdentifier("1")).thenReturn(item);
+      when(item.getName()).thenReturn("fileName");
+      when(item.getUUID()).thenReturn("123");
+      when(session.getItem("/Quarantine")).thenReturn(item);
+      when(item.getSession()).thenReturn(session);
+      when(item.getProperty("exo:restorePath")).thenReturn(property);
+      when(property.getString()).thenReturn("restorePath");
+      when(item.getPath()).thenReturn("path");
+      when(session.getItem("path")).thenReturn(item);
+      when(session.getItem("restorePath")).thenReturn(item);
+      when(session.getNodeByUUID("123")).thenReturn(released);
+      when(item.getParent()).thenReturn(parent);
+      when(parent.getNodes("fileName")).thenReturn(mock(NodeIterator.class));
+
+      fileDlpConnector.restorePositiveItem("1");
+
+      InOrder inOrder = inOrder(driveMark);
+      inOrder.verify(driveMark).moveBack(session, "path", "restorePath");
+      inOrder.verify(driveMark).unmark(released);
+      verify(session, never()).getWorkspace();
+      verify(indexingService).reindex("file", "1");
+    } finally {
+      EXO_CONTAINER_CONTEXT.reset();
+    }
+  }
+
+  /**
+   * A file put in quarantine records the drive it was taken from, as the
+   * Recycle Bin's deletion does, once where it goes back is saved: the
+   * release's test reads it.
+   */
+  @Test
+  public void aQuarantinedFileRecordsTheDriveItWasTakenFrom() throws Exception {
+    RecycleBinDriveMark driveMark = mock(RecycleBinDriveMark.class);
+    EXO_CONTAINER_CONTEXT.when(() -> ExoContainerContext.getService(RecycleBinDriveMark.class)).thenReturn(driveMark);
+    try {
+      Node quarantined = quarantineAFile();
+
+      InOrder inOrder = inOrder(quarantined, driveMark);
+      inOrder.verify(quarantined).setProperty("exo:restorePath", QUARANTINED_FROM);
+      inOrder.verify(quarantined).save();
+      inOrder.verify(driveMark).mark(quarantined, QUARANTINED_FROM);
+      inOrder.verify(quarantined).save();
+    } finally {
+      EXO_CONTAINER_CONTEXT.reset();
+    }
+  }
+
+  /**
+   * A drive the quarantine cannot record leaves the file with the path it
+   * goes back to, saved before: it is released as a file that records no
+   * drive. Mutant: the drive recorded in the save of the restore path (the
+   * path is lost with it).
+   */
+  @Test
+  public void aDriveThatCannotBeRecordedLeavesTheFileItsRestorePath() throws Exception {
+    RecycleBinDriveMark driveMark = mock(RecycleBinDriveMark.class);
+    EXO_CONTAINER_CONTEXT.when(() -> ExoContainerContext.getService(RecycleBinDriveMark.class)).thenReturn(driveMark);
+    doThrow(new RepositoryException("no drive")).when(driveMark).mark(any(Node.class), eq(QUARANTINED_FROM));
+    try {
+      Node quarantined = quarantineAFile();
+
+      InOrder inOrder = inOrder(quarantined, driveMark);
+      inOrder.verify(quarantined).setProperty("exo:restorePath", QUARANTINED_FROM);
+      inOrder.verify(quarantined).save();
+      inOrder.verify(driveMark).mark(quarantined, QUARANTINED_FROM);
+      inOrder.verify(quarantined).refresh(false);
+      verify(quarantined, times(1)).save();
+    } finally {
+      EXO_CONTAINER_CONTEXT.reset();
+    }
   }
 
   @Test
@@ -195,7 +488,12 @@ public class FileDlpConnectorTest {
 
     when(restoredDlpItemService.getRestoredDlpItemByReference(item.getUUID())).thenReturn(null);
     Node link = mock(Node.class);
-    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    // A link that cannot be marked does not keep the file, then in
+    // quarantine, from being unindexed and given its DLP item, nor the links
+    // after it from being marked.
+    Node failingLink = mock(Node.class);
+    doThrow(new RepositoryException("link")).when(failingLink).addMixin("exo:exoDlpItem");
+    when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(failingLink, link));
     when(item.getPath()).thenReturn("/path");
     COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(mock(DlpPositiveItemService.class));
     Property titleProperty = mock(Property.class);
@@ -212,11 +510,87 @@ public class FileDlpConnectorTest {
     when(session.getItem("/Quarantine")).thenReturn(item);
     NodeIterator nodeIterator = mock(NodeIterator.class);
     when(item.getNodes("fileName")).thenReturn(nodeIterator);
-    when(nodeIterator.hasNext()).thenReturn(false);
+    Node quarantined = mock(Node.class);
+    when(nodeIterator.hasNext()).thenReturn(true, false);
+    when(nodeIterator.nextNode()).thenReturn(quarantined);
 
     fileDlpConnector.treatItem("1", List.of(searchResult));
     verify(indexingService, times(1)).unindex("file", "1");
     verify(workspace, times(1)).move(item.getPath(), "/Quarantine/fileName");
+    verify(link).addMixin("exo:exoDlpItem");
+    verify(link).save();
+    // The file leaves the index once its restore path is written. Mutant: the
+    // unindex queued before the quarantine's writes.
+    InOrder written = inOrder(quarantined, indexingService);
+    written.verify(quarantined).save();
+    written.verify(indexingService).unindex("file", "1");
+  }
+
+  /**
+   * A file whose move into the quarantine fails leaves its links as they
+   * were: a marked link is hidden from ecms' document listings, and with no
+   * DLP item saved nothing would ever clear it. Mutant: the links marked before
+   * the move.
+   */
+  @Test
+  public void aQuarantineWhoseMoveFailsLeavesTheLinksUnmarked() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getWorkspace()).thenReturn(workspace);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("/path");
+    when(item.getUUID()).thenReturn("123");
+    Node link = mock(Node.class);
+    // Read only by a quarantine that marks the links before its move.
+    lenient().when(linkManager.getAllLinks(item, NodetypeConstant.EXO_SYMLINK, sessionProvider)).thenReturn(List.of(link));
+    doThrow(new RepositoryException("move")).when(workspace).move("/path", "/Quarantine/fileName");
+    SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
+    searchResult.setExcerpts(Map.of("title", List.of("test")));
+
+    fileDlpConnector.treatItem("1", List.of(searchResult));
+
+    verify(link, never()).addMixin("exo:exoDlpItem");
+    verify(indexingService, never()).unindex("file", "1");
+  }
+
+  /**
+   * A quarantine whose DLP item cannot be saved still leaves the file out of
+   * the index. Mutant: the unindex queued only once the item and the restore
+   * path are written.
+   */
+  @Test
+  public void aQuarantineWhoseItemCannotBeSavedStillUnindexesTheFile() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    Workspace workspace = mock(Workspace.class);
+    when(session.getWorkspace()).thenReturn(workspace);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("/path");
+    when(item.getUUID()).thenReturn("123");
+    DlpPositiveItemService dlpPositiveItemService = mock(DlpPositiveItemService.class);
+    COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(dlpPositiveItemService);
+    doThrow(new IllegalStateException("item")).when(dlpPositiveItemService).addDlpPositiveItem(any());
+    when(dlpOperationProcessor.getKeywords()).thenReturn("test");
+    SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
+    searchResult.setExcerpts(Map.of("title", List.of("test")));
+
+    fileDlpConnector.treatItem("1", List.of(searchResult));
+
+    verify(workspace).move("/path", "/Quarantine/fileName");
+    verify(indexingService).unindex("file", "1");
   }
 
   @Test
@@ -255,5 +629,35 @@ public class FileDlpConnectorTest {
     when(item.getPath()).thenReturn("path");
     WCM_CORE_UTILS.when(() -> WCMCoreUtils.getLinkInDocumentsApplication(item.getPath())).thenReturn("/url/path");
     assertEquals("/url/path", fileDlpConnector.getItemUrl("1"));
+  }
+
+  /** Puts in quarantine a file of a space's drive, as the scan does, and returns its node in the quarantine. */
+  private Node quarantineAFile() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    when(session.getWorkspace()).thenReturn(mock(Workspace.class));
+    Node item = mock(Node.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn(QUARANTINED_FROM);
+    when(item.getUUID()).thenReturn("123");
+    COMMONS_UTILS.when(() -> CommonsUtils.getService(DlpPositiveItemService.class)).thenReturn(mock(DlpPositiveItemService.class));
+    when(dlpOperationProcessor.getKeywords()).thenReturn("test");
+    Node quarantineHome = mock(Node.class);
+    Node quarantined = mock(Node.class);
+    NodeIterator quarantinedNodes = mock(NodeIterator.class);
+    when(session.getItem("/Quarantine")).thenReturn(quarantineHome);
+    when(quarantineHome.getNodes("fileName")).thenReturn(quarantinedNodes);
+    when(quarantinedNodes.hasNext()).thenReturn(true, false);
+    when(quarantinedNodes.nextNode()).thenReturn(quarantined);
+    SearchResult searchResult = new SearchResult("url", "title", "test", "detail", "imageUri", 1321332, 1L);
+    searchResult.setExcerpts(Map.of("title", List.of("test")));
+
+    fileDlpConnector.treatItem("1", List.of(searchResult));
+    return quarantined;
   }
 }
