@@ -209,10 +209,10 @@ public class FileDlpConnectorTest {
     when(item.getSession()).thenReturn(session);
     when(item.getProperty("exo:restorePath")).thenReturn(property);
     when(property.getString()).thenReturn("restorePath");
-    when(item.getPath()).thenReturn("path");
-    when(session.getItem("path")).thenReturn(item);
+    when(item.getPath()).thenReturn("/Quarantine/fileName");
+    when(session.getItem("/Quarantine/fileName")).thenReturn(item);
     when(session.getWorkspace()).thenReturn(workspace);
-    doThrow(new RepositoryException("move")).when(workspace).move("path", "restorePath");
+    doThrow(new RepositoryException("move")).when(workspace).move("/Quarantine/fileName", "restorePath");
     Node link = mock(Node.class);
     // Read only by a release that clears the links before its move.
     lenient().when(link.isNodeType("exo:exoDlpItem")).thenReturn(true);
@@ -223,6 +223,35 @@ public class FileDlpConnectorTest {
     verify(indexingService).unindex("file", "1");
     // Its links keep their mark for the next release.
     verify(link, never()).removeMixin("exo:exoDlpItem");
+  }
+
+  /**
+   * A release run again for a file an earlier release already brought back
+   * finds no restore path and fails, and leaves that file's index as it is.
+   * Mutant: the unindex on every failed release (the released file dropped
+   * from the index).
+   */
+  @Test
+  public void aReleaseRunAgainForAReleasedFileLeavesItsIndex() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getName()).thenReturn("fileName");
+    when(item.getPath()).thenReturn("/Groups/spaces/team/Documents/fileName");
+    Node quarantine = mock(Node.class);
+    when(quarantine.getSession()).thenReturn(session);
+    when(session.getItem("/Quarantine")).thenReturn(quarantine);
+    when(session.getItem("/Groups/spaces/team/Documents/fileName")).thenReturn(item);
+    when(item.getProperty("exo:restorePath")).thenThrow(new PathNotFoundException("exo:restorePath"));
+
+    assertFalse(fileDlpConnector.restorePositiveItem("1"));
+    verify(indexingService, never()).unindex("file", "1");
+    verify(indexingService, never()).reindex("file", "1");
   }
 
   /**

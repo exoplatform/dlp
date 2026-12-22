@@ -141,7 +141,10 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
    * after this read and before the file's unindex still gets that unindex,
    * queued after the release's own index operations: the released file then
    * stays out of the file index until it next changes, the indexing batch
-   * dropping the updates of an entity it deletes.
+   * dropping the updates of an entity it deletes. When that release has moved
+   * the file and taken its mark off before this step saves the mark, and
+   * clears the restore path only after this read, the file keeps the mark
+   * this step saved, in its folder.
    *
    * @return true when the file then records the drive it was taken from
    */

@@ -180,8 +180,9 @@ public class FileDlpConnector extends DlpServiceConnector {
       try {
         released = restoreFromQuarantine(node.getPath());
       } finally {
-        if (!released) {
-          // A release that did not happen leaves the file in quarantine, out of the index.
+        // A release that did not happen leaves the file in quarantine, out of
+        // the index; a file a release already brought back keeps its index.
+        if (!released && isInQuarantine(session, itemReference)) {
           indexingService.unindex(TYPE, itemReference);
         }
       }
@@ -210,6 +211,19 @@ public class FileDlpConnector extends DlpServiceConnector {
       }
     }
     return released;
+  }
+
+  /**
+   * @return whether the file is read in the quarantine, true when it cannot be
+   *         read: a file that may still be quarantined is kept out of the index
+   */
+  private boolean isInQuarantine(ExtendedSession session, String itemReference) {
+    try {
+      return session.getNodeByIdentifier(itemReference).getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/");
+    } catch (RepositoryException | RuntimeException e) {
+      LOGGER.warn("Whether the file {} is still in quarantine could not be read: it is taken out of the index", itemReference, e);
+      return true;
+    }
   }
 
   private boolean isIndexedByEs(String entityId) {
