@@ -180,13 +180,17 @@ public class FileDlpConnectorTest {
     verify(clearedLink, never()).removeMixin("exo:exoDlpItem");
     // A link that cannot be cleared does not undo the release, which is done.
     verify(indexingService, times(1)).reindex("file", "1");
+    // A released file is not taken out of the index. Mutant: the unindex on
+    // every release.
+    verify(indexingService, never()).unindex("file", "1");
     verify(restoredDlpItemService, times(1)).addRestoredDlpItem(any());
   }
 
   /**
    * A release whose move fails says so, so that its item is kept for another
-   * release, its links keeping their mark for it (481664). Mutants: the
-   * release reported as done before its move; the links cleared before it.
+   * release, its links keeping their mark for it (481664), and the file stays
+   * out of the index. Mutants: the release reported as done before its move;
+   * the links cleared before it; no unindex on a failed release.
    */
   @Test
   public void aReleaseWhoseMoveFailsReportsIt() throws Exception {
@@ -216,6 +220,7 @@ public class FileDlpConnectorTest {
 
     assertFalse(fileDlpConnector.restorePositiveItem("1"));
     verify(indexingService, never()).reindex("file", "1");
+    verify(indexingService).unindex("file", "1");
     // Its links keep their mark for the next release.
     verify(link, never()).removeMixin("exo:exoDlpItem");
   }

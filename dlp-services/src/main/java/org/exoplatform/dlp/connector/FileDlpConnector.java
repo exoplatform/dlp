@@ -177,7 +177,14 @@ public class FileDlpConnector extends DlpServiceConnector {
                                               .getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
       Node node = session.getNodeByIdentifier(itemReference);
       String fileName = node.getName();
-      released = restoreFromQuarantine(node.getPath());
+      try {
+        released = restoreFromQuarantine(node.getPath());
+      } finally {
+        if (!released) {
+          // A release that did not happen leaves the file in quarantine, out of the index.
+          indexingService.unindex(TYPE, itemReference);
+        }
+      }
       if (!released) {
         LOGGER.warn("The quarantine could not be read: the file {} is not released", fileName);
         return false;
