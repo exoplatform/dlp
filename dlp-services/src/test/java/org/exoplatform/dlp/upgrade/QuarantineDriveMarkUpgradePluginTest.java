@@ -33,7 +33,6 @@ import javax.jcr.Node;
 import javax.jcr.NodeIterator;
 import javax.jcr.Property;
 import javax.jcr.RepositoryException;
-import javax.jcr.Session;
 
 import org.junit.After;
 import org.junit.Before;
@@ -47,6 +46,7 @@ import org.exoplatform.container.xml.ValueParam;
 import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.jcr.RepositoryService;
 import org.exoplatform.services.jcr.core.ExtendedNode;
+import org.exoplatform.services.jcr.core.ExtendedSession;
 import org.exoplatform.services.jcr.core.ManageableRepository;
 import org.exoplatform.services.jcr.ext.common.SessionProvider;
 
@@ -58,7 +58,7 @@ public class QuarantineDriveMarkUpgradePluginTest {
 
   private RepositoryService             repositoryService;
 
-  private Session                       session;
+  private ExtendedSession               session;
 
   private RecycleBinDriveMark           driveMark;
 
@@ -74,7 +74,7 @@ public class QuarantineDriveMarkUpgradePluginTest {
     SessionProvider systemProvider = mock(SessionProvider.class);
     sessionProviders = mockStatic(SessionProvider.class);
     sessionProviders.when(SessionProvider::createSystemProvider).thenReturn(systemProvider);
-    session = mock(Session.class);
+    session = mock(ExtendedSession.class);
     when(systemProvider.getSession("collaboration", repository)).thenReturn(session);
     driveMark = mock(RecycleBinDriveMark.class);
     indexingService = mock(IndexingService.class);
@@ -130,7 +130,8 @@ public class QuarantineDriveMarkUpgradePluginTest {
   @Test
   public void aFileThatRecordsADriveIsLeftAsItIs() throws Exception {
     Node marked = file("marked.txt", TAKEN_FROM, true);
-    Node pathless = mock(Node.class);
+    ExtendedNode pathless = mock(ExtendedNode.class);
+    when(pathless.getIdentifier()).thenReturn("id-pathless");
     when(pathless.getPath()).thenReturn("/Quarantine/pathless");
     quarantineHolds(marked, pathless);
 
@@ -159,6 +160,23 @@ public class QuarantineDriveMarkUpgradePluginTest {
     verify(session).refresh(false);
     verify(indexingService).unindex("file", "id-failing.txt");
     verify(driveMark).mark(next, "/Groups/spaces/team/Documents/next.txt");
+  }
+
+  /**
+   * A file released between the listing and its turn is read again at its
+   * turn, out of the quarantine, and left as it is: neither marked nor
+   * unindexed. Mutant: the turn trusting the listing (the released file
+   * marked).
+   */
+  @Test
+  public void aFileReleasedSinceTheListingIsLeftAsItIs() throws Exception {
+    Node file = file("report.txt", TAKEN_FROM, false);
+    quarantineHolds(file);
+    when(file.getPath()).thenReturn(TAKEN_FROM);
+
+    assertEquals(0, plugin.markQuarantinedFiles(driveMark));
+
+    verifyNoInteractions(driveMark, indexingService);
   }
 
   /**
@@ -196,6 +214,10 @@ public class QuarantineDriveMarkUpgradePluginTest {
     when(nodes.hasNext()).thenAnswer(invocation -> iterator.hasNext());
     when(nodes.nextNode()).thenAnswer(invocation -> iterator.next());
     when(quarantine.getNodes()).thenReturn(nodes);
+    for (Node file : files) {
+      String id = ((ExtendedNode) file).getIdentifier();
+      when(session.getNodeByIdentifier(id)).thenReturn(file);
+    }
   }
 
   private Node file(String name, String restorePath, boolean recordsADrive) throws RepositoryException {

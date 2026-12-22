@@ -16,6 +16,10 @@
  */
 package org.exoplatform.dlp.upgrade;
 
+import java.util.ArrayList;
+import java.util.List;
+
+import javax.jcr.ItemNotFoundException;
 import javax.jcr.Node;
 import javax.jcr.NodeIterator;
 import javax.jcr.RepositoryException;
@@ -32,6 +36,7 @@ import org.exoplatform.dlp.connector.FileDlpConnector;
 import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.jcr.RepositoryService;
 import org.exoplatform.services.jcr.core.ExtendedNode;
+import org.exoplatform.services.jcr.core.ExtendedSession;
 import org.exoplatform.services.jcr.ext.common.SessionProvider;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
@@ -57,6 +62,8 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
   private static final String RESTORE_PATH        = "exo:restorePath";
 
   private static final String RECYCLE_BIN_OWNER   = "exo:recycleBinOwner";
+
+  private static final String QUARANTINE_PATH     = "/" + FileDlpConnector.DLP_QUARANTINE_FOLDER;
 
   private final RepositoryService repositoryService;
 
@@ -92,22 +99,27 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
    * @return the number of files marked
    */
   int markQuarantinedFiles(RecycleBinDriveMark driveMark) {
+    int marked = 0;
+    for (String fileId : listQuarantinedFiles()) {
+      if (mark(fileId, driveMark)) {
+        marked++;
+      }
+    }
+    return marked;
+  }
+
+  private List<String> listQuarantinedFiles() {
     SessionProvider systemProvider = SessionProvider.createSystemProvider();
     try {
       Session session = systemProvider.getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
-      String quarantinePath = "/" + FileDlpConnector.DLP_QUARANTINE_FOLDER;
-      if (!session.itemExists(quarantinePath)) {
-        return 0;
-      }
-      int marked = 0;
-      NodeIterator files = ((Node) session.getItem(quarantinePath)).getNodes();
-      while (files.hasNext()) {
-        Node file = files.nextNode();
-        if (mark(session, file, driveMark)) {
-          marked++;
+      List<String> fileIds = new ArrayList<>();
+      if (session.itemExists(QUARANTINE_PATH)) {
+        NodeIterator files = ((Node) session.getItem(QUARANTINE_PATH)).getNodes();
+        while (files.hasNext()) {
+          fileIds.add(((ExtendedNode) files.nextNode()).getIdentifier());
         }
       }
-      return marked;
+      return fileIds;
     } catch (RepositoryException e) {
       throw new IllegalStateException("The files in quarantine could not be read: they are not marked", e);
     } finally {
@@ -124,42 +136,58 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
   }
 
   /**
+   * Reads the file again at its turn, in a session of its own: a file
+   * released since the listing is left as it is.
+   *
    * @return true when the file then records the drive it was taken from
    */
-  private boolean mark(Session session, Node file, RecycleBinDriveMark driveMark) {
+  private boolean mark(String fileId, RecycleBinDriveMark driveMark) {
+    SessionProvider systemProvider = SessionProvider.createSystemProvider();
     String path = null;
     try {
-      path = file.getPath();
-      if (!file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
+      Session session = systemProvider.getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
+      Node file;
+      try {
+        file = ((ExtendedSession) session).getNodeByIdentifier(fileId);
+        path = file.getPath();
+        if (!path.startsWith(QUARANTINE_PATH + "/") || !file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
+          return false;
+        }
+      } catch (ItemNotFoundException e) {
+        return false;
+      } catch (RepositoryException | RuntimeException e) {
+        LOG.warn("{}: the quarantined file {} could not be read", DESCRIPTION, fileId, e);
         return false;
       }
-    } catch (RepositoryException | RuntimeException e) {
-      LOG.warn("{}: the quarantined file {} could not be read", DESCRIPTION, path, e);
-      return false;
-    }
-    try {
-      driveMark.mark(file, file.getProperty(RESTORE_PATH).getString());
-      session.save();
-      // A drive that is not resolved records nothing.
-      return file.hasProperty(RECYCLE_BIN_OWNER);
-    } catch (RepositoryException | RuntimeException e) {
-      LOG.warn("{}: the drive the quarantined file {} was taken from could not be recorded", DESCRIPTION, path, e);
       try {
-        session.refresh(false);
-      } catch (RepositoryException refreshError) {
-        LOG.warn("{}: the pending change of {} could not be discarded", DESCRIPTION, path, refreshError);
+        driveMark.mark(file, file.getProperty(RESTORE_PATH).getString());
+        session.save();
+        // A drive that is not resolved records nothing.
+        return file.hasProperty(RECYCLE_BIN_OWNER);
+      } catch (RepositoryException | RuntimeException e) {
+        LOG.warn("{}: the drive the quarantined file {} was taken from could not be recorded", DESCRIPTION, path, e);
+        try {
+          session.refresh(false);
+        } catch (RepositoryException refreshError) {
+          LOG.warn("{}: the pending change of {} could not be discarded", DESCRIPTION, path, refreshError);
+        }
+        return false;
+      } finally {
+        // Written or not, the file stays out of the index, as the quarantine leaves it.
+        unindex(fileId, path);
       }
+    } catch (RepositoryException e) {
+      LOG.warn("{}: the quarantined file {} could not be read", DESCRIPTION, fileId, e);
       return false;
     } finally {
-      // Written or not, the file stays out of the index, as the quarantine leaves it.
-      unindex(file, path);
+      systemProvider.close();
     }
   }
 
-  private void unindex(Node file, String path) {
+  private void unindex(String fileId, String path) {
     try {
-      indexingService.unindex(FileDlpConnector.TYPE, ((ExtendedNode) file).getIdentifier());
-    } catch (RepositoryException | RuntimeException e) {
+      indexingService.unindex(FileDlpConnector.TYPE, fileId);
+    } catch (RuntimeException e) {
       LOG.warn("{}: the quarantined file {} could not be taken out of the index", DESCRIPTION, path, e);
     }
   }
