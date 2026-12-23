@@ -110,10 +110,13 @@ public class DlpPositiveItemServiceImpl implements DlpPositiveItemService {
         return;
       }
       DlpServiceConnector connector = dlpOperationProcessor.getConnectors().get(dlpPositiveItemEntity.getType());
-      // The item goes once its release succeeded: a failed release leaves it
-      // to be released again (481664).
+      // The item goes once its release succeeded: a failed release keeps it,
+      // to be released again, and a release its connector refuses keeps it,
+      // to be deleted (481664).
       if (connector == null || !connector.restorePositiveItem(dlpPositiveItemEntity.getReference())) {
-        LOG.warn("The DlpItem {} was not released: it is kept for another release", itemId);
+        LOG.warn("The DlpItem {} was not released: it is kept ({})",
+                 itemId,
+                 connector == null ? "no connector handles its type" : "the connector's log says why");
         return;
       }
       dlpPositiveItemDAO.delete(dlpPositiveItemEntity);
