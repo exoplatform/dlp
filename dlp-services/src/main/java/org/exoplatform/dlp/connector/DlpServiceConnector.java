@@ -73,8 +73,10 @@ public abstract class DlpServiceConnector extends BaseComponentPlugin {
   public abstract boolean processItem(String entityId);
 
   /**
-   * Removes the content of a deleted positive item while it is still in
-   * quarantine: a content a release already brought back is left where it is.
+   * Removes the content of a deleted positive item while it is in quarantine: a
+   * content a release already brought back is left where it is. Where the
+   * content is, not the item, decides: a content quarantined again since,
+   * under a newer item, is removed by either item's deletion.
    *
    * @param itemReference the reference of the deleted item's content
    */
@@ -85,11 +87,15 @@ public abstract class DlpServiceConnector extends BaseComponentPlugin {
   public abstract boolean checkExternal(String userId);
 
   /**
-   * Releases an item back to where it was taken from.
+   * Releases an item back to where it was taken from, while its content is in
+   * quarantine: a content a release already brought back, or moved elsewhere
+   * since, is not released. Where the content is, not the item, decides: a
+   * content quarantined again since, under a newer item, is released by either
+   * item.
    *
    * @param itemReference the item's reference
-   * @return true once the item is back; false when the release failed, which
-   *         the connector logs
+   * @return true once the item is back; false when the release failed or the
+   *         content is no longer in quarantine, which the connector logs
    */
   public abstract boolean restorePositiveItem(String itemReference);
 }

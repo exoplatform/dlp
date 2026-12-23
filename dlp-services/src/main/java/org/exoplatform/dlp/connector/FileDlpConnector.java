@@ -177,6 +177,14 @@ public class FileDlpConnector extends DlpServiceConnector {
                                               .getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
       Node node = session.getNodeByIdentifier(itemReference);
       String fileName = node.getName();
+      if (!isUnderQuarantine(node.getPath())) {
+        // A file outside the quarantine (a release already brought it back, or
+        // it went to the trash since) is not released, whatever restore path it
+        // holds, and the item that outlived the release is kept. A file
+        // quarantined again since is released by either item.
+        LOGGER.warn("The file {} of the dlp item is no longer in quarantine: it is not released", fileName);
+        return false;
+      }
       try {
         released = restoreFromQuarantine(node.getPath());
       } finally {
@@ -219,11 +227,19 @@ public class FileDlpConnector extends DlpServiceConnector {
    */
   private boolean isInQuarantine(ExtendedSession session, String itemReference) {
     try {
-      return session.getNodeByIdentifier(itemReference).getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/");
+      return isUnderQuarantine(session.getNodeByIdentifier(itemReference).getPath());
     } catch (RepositoryException | RuntimeException e) {
       LOGGER.warn("Whether the file {} is still in quarantine could not be read: it is taken out of the index", itemReference, e);
       return true;
     }
+  }
+
+  /**
+   * @return whether the path lies below the quarantine folder; a folder whose
+   *         name only begins like it does not count
+   */
+  public static boolean isUnderQuarantine(String path) {
+    return path.startsWith("/" + DLP_QUARANTINE_FOLDER + "/");
   }
 
   private boolean isIndexedByEs(String entityId) {
@@ -270,7 +286,7 @@ public class FileDlpConnector extends DlpServiceConnector {
       String fileName = node.getName();
       String restorePath = fixRestorePath(node.getPath());
       RestoredDlpItem restoredDlpItem = findRestoredDlpItem(node.getUUID());
-      if (!node.getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/")
+      if (!isUnderQuarantine(node.getPath())
           && (restoredDlpItem == null || getNodeLastModifiedDate(node) > restoredDlpItem.getDetectionDate())) {
         LOGGER.debug("Item {} is put in DLP quarantine", entityId);
         workspace.move(node.getPath(), "/" + DLP_QUARANTINE_FOLDER + "/" + fileName);
@@ -337,7 +353,7 @@ public class FileDlpConnector extends DlpServiceConnector {
       Node node = session.getNodeByIdentifier(itemReference);
 
       if (node != null && dlpQuarantineNode != null) {
-        if (!node.getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/")) {
+        if (!isUnderQuarantine(node.getPath())) {
           // A release already brought the file back to its drive: the item
           // outlived it, and only the item goes.
           LOGGER.warn("The file {} of the deleted dlp item is no longer in quarantine: it is left where it is", node.getName());

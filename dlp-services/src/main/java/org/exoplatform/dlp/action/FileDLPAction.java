@@ -118,6 +118,6 @@ public class FileDLPAction implements AdvancedAction {
    * reads, is scanned, which would keep it in the queue until its release.
    */
   private boolean isQuarantined(NodeImpl node) throws RepositoryException {
-    return node.getPath().startsWith("/" + FileDlpConnector.DLP_QUARANTINE_FOLDER + "/");
+    return FileDlpConnector.isUnderQuarantine(node.getPath());
   }
 }
