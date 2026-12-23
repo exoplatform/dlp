@@ -33,6 +33,7 @@ import org.exoplatform.container.PortalContainer;
 import org.exoplatform.container.monitor.jvm.ServerStartupWaiter;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.dlp.connector.FileDlpConnector;
+import org.exoplatform.dlp.constant.QuarantineMarkOutcome;
 import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
 import org.exoplatform.services.jcr.RepositoryService;
 import org.exoplatform.services.jcr.core.ExtendedNode;
@@ -47,9 +48,21 @@ import org.exoplatform.services.log.Log;
  * (481664): the release of such a file then takes the Recycle Bin's test, as
  * the release of a file quarantined since does. A file that already records
  * a drive is left as it is; a file whose drive cannot be recorded is logged
- * and left as it was, and the others go on. With no drive mark registered,
- * nothing is recorded. It runs once the server has started, since the drive
- * mark is a Spring service of the documents add-on.
+ * and left as it was, and the others go on. A run in which a file could not
+ * be read or marked throws once the others are done, so that the upgrade
+ * service records no execution: under the base gate the step is attempted
+ * again each time the upgrade service starts (at a startup; in a cluster, on
+ * the node that holds its election) until a run completes, the files already
+ * marked being left as they are; a first run that failed at a version the server
+ * already had waits for a newer version.
+ * The step takes no lock: two servers starting together may both mark a file,
+ * with the same drive, read from its restore path; should the engine refuse
+ * the second save, that server's run throws while the file holds the other
+ * server's mark. The execution record is the cluster's, so a run completed on
+ * one server ends the attempts on every server. With no drive mark
+ * registered, no file is marked and the run returns: the upgrade service
+ * records it, and the step does not run again. It runs once the server has started, since
+ * the drive mark is a Spring service of the documents add-on.
  */
 public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
 
@@ -96,14 +109,27 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
   }
 
   /**
+   * Marks each file in quarantine, then throws when one of them could not be
+   * read or marked: the others are marked first.
+   *
    * @return the number of files marked
+   * @throws IllegalStateException when a file could not be read or marked
    */
   int markQuarantinedFiles(RecycleBinDriveMark driveMark) {
     int marked = 0;
+    int failed = 0;
     for (String fileId : listQuarantinedFiles()) {
-      if (mark(fileId, driveMark)) {
+      QuarantineMarkOutcome outcome = mark(fileId, driveMark);
+      if (outcome == QuarantineMarkOutcome.MARKED) {
         marked++;
+      } else if (outcome == QuarantineMarkOutcome.FAILED) {
+        failed++;
       }
+    }
+    if (failed > 0) {
+      throw new IllegalStateException(DESCRIPTION + ": " + marked + " file(s) marked, " + failed
+          + " could not be read or marked (named in the log): the step is attempted again each time the upgrade service"
+          + " starts until a run completes; a first run that failed at a version the server already had waits for a newer version");
     }
     return marked;
   }
@@ -137,8 +163,9 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
 
   /**
    * Reads the file again at its turn, in a session of its own: a file
-   * released since the listing, or gone, is left as it is. A release that runs
-   * after this read and before the file's unindex still gets that unindex,
+   * released since the listing, or gone before that read, is left as it is;
+   * one removed between that read and the save of its mark counts as failed.
+   * A release that runs after this read and before the file's unindex still gets that unindex,
    * queued after the release's own index operations: the released file then
    * stays out of the file index until it next changes, the indexing batch
    * dropping the updates of an entity it deletes. When that release has moved
@@ -146,9 +173,11 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
    * clears the restore path only after this read, the file keeps the mark
    * this step saved, in its folder.
    *
-   * @return true when the file then records the drive it was taken from
+   * @return {@link QuarantineMarkOutcome#MARKED} when the file then records
+   *         the drive it was taken from, {@link QuarantineMarkOutcome#FAILED}
+   *         when it, or its drive, could not be read or written
    */
-  private boolean mark(String fileId, RecycleBinDriveMark driveMark) {
+  private QuarantineMarkOutcome mark(String fileId, RecycleBinDriveMark driveMark) {
     SessionProvider systemProvider = SessionProvider.createSystemProvider();
     String path = null;
     try {
@@ -158,19 +187,19 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
         file = ((ExtendedSession) session).getNodeByIdentifier(fileId);
         path = file.getPath();
         if (!path.startsWith(QUARANTINE_PATH + "/") || !file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
-          return false;
+          return QuarantineMarkOutcome.LEFT;
         }
       } catch (ItemNotFoundException e) {
-        return false;
+        return QuarantineMarkOutcome.LEFT;
       } catch (RepositoryException | RuntimeException e) {
         LOG.warn("{}: the quarantined file {} could not be read", DESCRIPTION, fileId, e);
-        return false;
+        return QuarantineMarkOutcome.FAILED;
       }
       try {
         driveMark.mark(file, file.getProperty(RESTORE_PATH).getString());
         session.save();
         // A drive that is not resolved records nothing.
-        return file.hasProperty(RECYCLE_BIN_OWNER);
+        return file.hasProperty(RECYCLE_BIN_OWNER) ? QuarantineMarkOutcome.MARKED : QuarantineMarkOutcome.LEFT;
       } catch (RepositoryException | RuntimeException e) {
         LOG.warn("{}: the drive the quarantined file {} was taken from could not be recorded", DESCRIPTION, path, e);
         try {
@@ -178,14 +207,14 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
         } catch (RepositoryException refreshError) {
           LOG.warn("{}: the pending change of {} could not be discarded", DESCRIPTION, path, refreshError);
         }
-        return false;
+        return QuarantineMarkOutcome.FAILED;
       } finally {
         // Written or not, the file stays out of the index, as the quarantine leaves it.
         unindex(fileId, path);
       }
     } catch (RepositoryException e) {
       LOG.warn("{}: the quarantined file {} could not be read", DESCRIPTION, fileId, e);
-      return false;
+      return QuarantineMarkOutcome.FAILED;
     } finally {
       systemProvider.close();
     }
