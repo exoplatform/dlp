@@ -186,7 +186,7 @@ public class QuarantineDriveMarkUpgradePlugin extends UpgradeProductPlugin {
       try {
         file = ((ExtendedSession) session).getNodeByIdentifier(fileId);
         path = file.getPath();
-        if (!path.startsWith(QUARANTINE_PATH + "/") || !file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
+        if (!FileDlpConnector.isUnderQuarantine(path) || !file.hasProperty(RESTORE_PATH) || file.hasProperty(RECYCLE_BIN_OWNER)) {
           return QuarantineMarkOutcome.LEFT;
         }
       } catch (ItemNotFoundException e) {
