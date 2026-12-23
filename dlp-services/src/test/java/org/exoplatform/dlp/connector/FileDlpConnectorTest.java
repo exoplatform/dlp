@@ -605,6 +605,7 @@ public class FileDlpConnectorTest {
     Node dlpQuarantineNode = mock(Node.class);
 
     when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getPath()).thenReturn("/Quarantine/file");
     when(session.getItem("/Quarantine")).thenReturn(dlpQuarantineNode);
 
     fileDlpConnector.removePositiveItem("1");
@@ -613,6 +614,41 @@ public class FileDlpConnectorTest {
     Utils.removeDeadSymlinks(item, false);
     verify(item, times(1)).remove();
     verify(dlpQuarantineNode, times(1)).save();
+  }
+
+  /**
+   * The item of a file a release already brought back to its drive, which
+   * outlived the release (its delete failed, or the server stopped in
+   * between), is deleted without its file: the file is left in its drive,
+   * with its links. Mutant: the quarantine path test removed.
+   */
+  @Test
+  public void removePositiveItemLeavesAFileOutsideTheQuarantine() throws Exception {
+    // the static mock records the other tests' calls
+    UTILS.clearInvocations();
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node released = mock(Node.class);
+    Node dlpQuarantineNode = mock(Node.class);
+    when(session.getNodeByIdentifier("2")).thenReturn(released);
+    when(released.getPath()).thenReturn("/Groups/spaces/space/Documents/file");
+    when(session.getItem("/Quarantine")).thenReturn(dlpQuarantineNode);
+    // a file whose name only begins like the quarantine folder is outside it
+    Node lookalike = mock(Node.class);
+    when(session.getNodeByIdentifier("3")).thenReturn(lookalike);
+    when(lookalike.getPath()).thenReturn("/QuarantineArchive/file");
+
+    fileDlpConnector.removePositiveItem("2");
+    fileDlpConnector.removePositiveItem("3");
+
+    verify(released, never()).remove();
+    verify(lookalike, never()).remove();
+    verify(dlpQuarantineNode, never()).save();
+    UTILS.verify(() -> Utils.removeDeadSymlinks(any(Node.class), anyBoolean()), never());
   }
 
   @Test
