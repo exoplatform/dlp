@@ -72,6 +72,12 @@ public abstract class DlpServiceConnector extends BaseComponentPlugin {
 
   public abstract boolean processItem(String entityId);
 
+  /**
+   * Removes the content of a deleted positive item while it is still in
+   * quarantine: a content a release already brought back is left where it is.
+   *
+   * @param itemReference the reference of the deleted item's content
+   */
   public abstract void removePositiveItem(String itemReference);
 
   public abstract String getItemUrl(String itemReference);

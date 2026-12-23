@@ -17,6 +17,9 @@
 package org.exoplatform.dlp.upgrade;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -42,6 +45,7 @@ import org.mockito.MockedStatic;
 
 import org.exoplatform.commons.api.settings.SettingService;
 import org.exoplatform.commons.search.index.IndexingService;
+import org.exoplatform.commons.upgrade.UpgradePluginExecutionContext;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
 import org.exoplatform.services.cms.documents.security.RecycleBinDriveMark;
@@ -145,18 +149,25 @@ public class QuarantineDriveMarkUpgradePluginTest {
   /**
    * A file whose drive cannot be recorded is left as it was, its pending
    * change discarded and the file out of the index, and the next one is still
-   * marked. Mutants: the failure ending the run (the next file left
-   * unmarked); a file that failed not taken out of the index.
+   * marked; the run then throws, so that it is not recorded and is attempted
+   * again at a later startup. Mutants: the failure ending the run (the next file left
+   * unmarked); a file that failed not taken out of the index; the run
+   * returning normally over the failure.
    */
   @Test
   public void aFileThatCannotBeMarkedDoesNotStopTheOthers() throws Exception {
     Node failing = file("failing.txt", TAKEN_FROM, false);
     Node next = file("next.txt", "/Groups/spaces/team/Documents/next.txt", false);
     when(next.hasProperty("exo:recycleBinOwner")).thenReturn(false, true);
+    Node last = file("last.txt", "/Groups/spaces/team/Documents/last.txt", false);
+    when(last.hasProperty("exo:recycleBinOwner")).thenReturn(false, true);
     doThrow(new RepositoryException("resolve")).when(driveMark).mark(failing, TAKEN_FROM);
-    quarantineHolds(failing, next);
+    quarantineHolds(failing, next, last);
 
-    assertEquals(1, plugin.markQuarantinedFiles(driveMark));
+    IllegalStateException failure = assertThrows(IllegalStateException.class, () -> plugin.markQuarantinedFiles(driveMark));
+
+    // the counts differ, so the message cannot swap them unseen
+    assertTrue(failure.getMessage(), failure.getMessage().contains("2 file(s) marked, 1 could not be read or marked"));
 
     verify(session).refresh(false);
     verify(indexingService).unindex("file", "id-failing.txt");
@@ -182,9 +193,10 @@ public class QuarantineDriveMarkUpgradePluginTest {
 
   /**
    * A file gone since the listing, and one whose read fails, are left while
-   * the run goes on: the next file is still marked. Mutants: the gone file's
-   * read failure ending the run; a failure other than a repository one ending
-   * it.
+   * the run goes on: the next file is still marked. The run then throws for
+   * the unreadable file only: a gone file is nothing to do. Mutants: the gone
+   * file's read failure ending the run; a failure other than a repository one
+   * ending it; the gone file counted as a failure.
    */
   @Test
   public void aFileGoneOrUnreadableAtItsTurnDoesNotStopTheOthers() throws Exception {
@@ -196,7 +208,9 @@ public class QuarantineDriveMarkUpgradePluginTest {
     when(session.getNodeByIdentifier("id-gone.txt")).thenThrow(new ItemNotFoundException("gone"));
     when(session.getNodeByIdentifier("id-unreadable.txt")).thenThrow(new IllegalStateException("unreadable"));
 
-    assertEquals(1, plugin.markQuarantinedFiles(driveMark));
+    IllegalStateException failure = assertThrows(IllegalStateException.class, () -> plugin.markQuarantinedFiles(driveMark));
+
+    assertTrue(failure.getMessage(), failure.getMessage().contains("1 file(s) marked, 1 could not be read or marked"));
 
     verify(driveMark).mark(next, "/Groups/spaces/team/Documents/next.txt");
     verify(indexingService, never()).unindex("file", "id-gone.txt");
@@ -227,6 +241,74 @@ public class QuarantineDriveMarkUpgradePluginTest {
     noMark.processUpgrade("1", "2");
 
     verify(session, never()).itemExists(any());
+  }
+
+  /**
+   * A file whose own session cannot be opened at its turn is a failure, as
+   * one that cannot be read: the run then throws, so that it is not recorded.
+   * Mutant: that failure taken for a file with nothing to do.
+   */
+  @Test
+  public void aFileWhoseSessionCannotBeOpenedFailsTheRun() throws Exception {
+    ManageableRepository repository = repositoryService.getCurrentRepository();
+    SessionProvider listing = mock(SessionProvider.class);
+    when(listing.getSession("collaboration", repository)).thenReturn(session);
+    SessionProvider failing = mock(SessionProvider.class);
+    when(failing.getSession("collaboration", repository)).thenThrow(new RepositoryException("session"));
+    sessionProviders.when(SessionProvider::createSystemProvider).thenReturn(listing, failing);
+    quarantineHolds(file("closed.txt", TAKEN_FROM, false));
+
+    IllegalStateException failure = assertThrows(IllegalStateException.class, () -> plugin.markQuarantinedFiles(driveMark));
+
+    assertTrue(failure.getMessage(), failure.getMessage().contains("0 file(s) marked, 1 could not be read or marked"));
+    verifyNoInteractions(driveMark);
+  }
+
+  /**
+   * A run in which a file could not be marked fails the upgrade step itself,
+   * so that the upgrade service records no execution; a run with nothing
+   * failed returns. Mutant: the failure caught in processUpgrade.
+   */
+  @Test
+  public void aRunWithAFailedFileIsNotRecorded() throws Exception {
+    QuarantineDriveMarkUpgradePlugin started = new QuarantineDriveMarkUpgradePlugin(mock(SettingService.class),
+                                                                                    repositoryService,
+                                                                                    indexingService,
+                                                                                    params()) {
+      @Override
+      void awaitServerStartup() {
+        // started
+      }
+
+      @Override
+      RecycleBinDriveMark getDriveMark() {
+        return driveMark;
+      }
+    };
+    Node failing = file("failing.txt", TAKEN_FROM, false);
+    doThrow(new RepositoryException("resolve")).when(driveMark).mark(failing, TAKEN_FROM);
+    quarantineHolds(failing);
+
+    assertThrows(IllegalStateException.class, () -> started.processUpgrade("1", "2"));
+
+    Node marked = file("marked.txt", TAKEN_FROM, true);
+    quarantineHolds(marked);
+    started.processUpgrade("1", "2");
+  }
+
+  /**
+   * The base gate is kept: a run that threw during an upgrade to 7.3.1 left
+   * 7.3.0 recorded with no execution, while the failed startup stored the
+   * group's version, 7.3.1; the next startup at 7.3.1 still runs the step. A
+   * first run that failed at the version the server already had waits for a
+   * newer one. Mutants: the gate overridden to proceed or stop regardless; the
+   * gate comparing with the group's version instead of the recorded one.
+   */
+  @Test
+  public void aFailedRunIsAttemptedAgainUnderTheBaseGate() {
+    assertTrue(plugin.shouldProceedToUpgrade("7.3.1", "7.3.0", null));
+    assertTrue(plugin.shouldProceedToUpgrade("7.3.1", "7.3.1", new UpgradePluginExecutionContext("7.3.0", 0)));
+    assertFalse(plugin.shouldProceedToUpgrade("7.3.0", "7.3.0", new UpgradePluginExecutionContext("7.3.0", 0)));
   }
 
   private void quarantineHolds(Node... files) throws RepositoryException {

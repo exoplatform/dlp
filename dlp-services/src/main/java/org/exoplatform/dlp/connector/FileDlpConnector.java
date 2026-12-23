@@ -337,6 +337,12 @@ public class FileDlpConnector extends DlpServiceConnector {
       Node node = session.getNodeByIdentifier(itemReference);
 
       if (node != null && dlpQuarantineNode != null) {
+        if (!node.getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/")) {
+          // A release already brought the file back to its drive: the item
+          // outlived it, and only the item goes.
+          LOGGER.warn("The file {} of the deleted dlp item is no longer in quarantine: it is left where it is", node.getName());
+          return;
+        }
         Utils.removeDeadSymlinks(node, false);
         node.remove();
         dlpQuarantineNode.save();
