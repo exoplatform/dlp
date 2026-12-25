@@ -132,6 +132,22 @@ public class FileDlpConnectorTest {
   }
 
   @Test
+  public void processItemInQuarantine() throws Exception {
+    ManageableRepository repository = mock(ManageableRepository.class);
+    when(repositoryService.getCurrentRepository()).thenReturn(repository);
+    ExtendedSession session = mock(ExtendedSession.class);
+    SessionProvider sessionProvider = mock(SessionProvider.class);
+    WCM_CORE_UTILS.when(() -> WCMCoreUtils.getSystemSessionProvider()).thenReturn(sessionProvider);
+    when(sessionProvider.getSession("collaboration", repository)).thenReturn(session);
+    Node item = mock(Node.class);
+    when(session.getNodeByIdentifier("1")).thenReturn(item);
+    when(item.getPath()).thenReturn("/Quarantine/fileName");
+
+    assertTrue(fileDlpConnector.processItem("1"));
+    verify(fileSearchServiceConnector, never()).isIndexed(any(), anyString());
+  }
+
+  @Test
   public void restorePositiveItem() throws Exception {
     ManageableRepository repository = mock(ManageableRepository.class);
     when(repositoryService.getCurrentRepository()).thenReturn(repository);
