@@ -2,7 +2,7 @@ package org.exoplatform.dlp.processor.impl;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -145,14 +145,14 @@ public class DlpOperationProcessorImpl extends DlpOperationProcessor implements 
 
   private int processBulk(int offset) {
 
-    Map<String, List<DlpOperation>> dlpQueueSorted = new HashMap<>();
+    Map<String, Map<String, List<DlpOperation>>> dlpQueueSorted = new HashMap<>();
 
     // Get BATCH_NUMBER (default = 1000) first dlp operations
     List<DlpOperation> dlpOperations = dlpOperationDAO.findAllFirstWithOffset(offset, batchNumber);
     LOGGER.debug("{} DLP operations found", dlpOperations.size());
 
-    // Get all Dlp operations and order them per type in map:
-    // <Operation, <Type, List<DlpOperation>>>
+    // Get all Dlp operations and order them per type and entity in map:
+    // <Type, <EntityId, List<DlpOperation>>>
     for (DlpOperation dlpOperation : dlpOperations) {
       putDlpOperationInMemoryQueue(dlpOperation, dlpQueueSorted);
     }
@@ -161,27 +161,42 @@ public class DlpOperationProcessorImpl extends DlpOperationProcessor implements 
 
     // Process dlp operation
     
-    for (Entry<String, List<DlpOperation>> dlpQueuSortedEntry : dlpQueueSorted.entrySet()) {
+    for (Entry<String, Map<String, List<DlpOperation>>> dlpQueuSortedEntry : dlpQueueSorted.entrySet()) {
       DlpServiceConnector connector = getConnectors().get(dlpQueuSortedEntry.getKey());
-      List<DlpOperation> dlpOperationsList = dlpQueuSortedEntry.getValue();
-      if (dlpOperationsList == null || dlpOperationsList.isEmpty()) {
-        continue;
-      }
-      LOGGER.debug("Will proceed to DLP operation list for type {}, size {}", dlpQueuSortedEntry.getKey(), dlpOperationsList.size());
-      Iterator<DlpOperation> dlpOperationsIterator = dlpOperationsList.iterator();
-      while (dlpOperationsIterator.hasNext()) {
+      Map<String, List<DlpOperation>> dlpOperationsByEntity = dlpQueuSortedEntry.getValue();
+      LOGGER.debug("Will proceed to DLP operation list for type {}, {} entities",
+                   dlpQueuSortedEntry.getKey(),
+                   dlpOperationsByEntity.size());
+      // An entity is processed once, whatever the number of its operations
+      for (Entry<String, List<DlpOperation>> entityEntry : dlpOperationsByEntity.entrySet()) {
         if (isInterrupted()) {
           throw new RuntimeException("Dlp queue processing interrupted");
         }
-        DlpOperation dlpOperation = dlpOperationsIterator.next();
-        LOGGER.debug("Call processItem for dlpOperation {}", dlpOperation.toString());
-        if (connector.processItem(dlpOperation.getEntityId())) {
-          dlpOperationDAO.delete(dlpOperation);
-          nbElementsStayingInQueue--;
+        LOGGER.debug("Call processItem for entity {}, queued by {} operations",
+                     entityEntry.getKey(),
+                     entityEntry.getValue().size());
+        if (connector.processItem(entityEntry.getKey())) {
+          nbElementsStayingInQueue -= removeProcessedOperations(entityEntry.getValue());
         }
       }
     }
     return nbElementsStayingInQueue;
+  }
+
+  /**
+   * Removes from queue the operations of a processed entity. When the entity
+   * was queued several times, its last operation stays in queue, for the next
+   * execution to process its latest content. It stays rather than being queued
+   * anew, which the loop of the current execution would read at once.
+   *
+   * @param dlpOperations the operations of the entity, in queue order
+   * @return the number of operations removed from queue
+   */
+  private int removeProcessedOperations(List<DlpOperation> dlpOperations) {
+    int size = dlpOperations.size();
+    List<DlpOperation> removedOperations = size > 1 ? dlpOperations.subList(0, size - 1) : dlpOperations;
+    removedOperations.forEach(dlpOperationDAO::delete);
+    return removedOperations.size();
   }
 
   /**
@@ -190,13 +205,10 @@ public class DlpOperationProcessorImpl extends DlpOperationProcessor implements 
    * @param dlpOperation the operation to add to the Temporary inMemory DlpQueue
    * @param dlpQueueSorted Temporary inMemory DlpQueue
    */
-  private void putDlpOperationInMemoryQueue(DlpOperation dlpOperation, Map<String, List<DlpOperation>> dlpQueueSorted) {
-    // Check if the operation map already contains a specific type
-    if (!dlpQueueSorted.containsKey(dlpOperation.getEntityType())) {
-      // If not add a new type for the operation above
-      dlpQueueSorted.put(dlpOperation.getEntityType(), new ArrayList<>());
-    }
-    // Add the dlp operation in the specific Operation -> Type
-    dlpQueueSorted.get(dlpOperation.getEntityType()).add(dlpOperation);
+  private void putDlpOperationInMemoryQueue(DlpOperation dlpOperation,
+                                            Map<String, Map<String, List<DlpOperation>>> dlpQueueSorted) {
+    dlpQueueSorted.computeIfAbsent(dlpOperation.getEntityType(), type -> new LinkedHashMap<>())
+                  .computeIfAbsent(dlpOperation.getEntityId(), entityId -> new ArrayList<>())
+                  .add(dlpOperation);
   }
 }

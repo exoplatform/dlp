@@ -110,8 +110,8 @@ public class FileDlpConnector extends DlpServiceConnector {
   @Override
   public boolean processItem(String entityId) {
     LOGGER.debug("Process item {}", entityId);
-    if (!itemExist(entityId) || isInTrash(entityId)) {
-      // if a document is in trash, we cannot check it because it is not indexed.
+    if (!itemExist(entityId) || isInTrashOrQuarantine(entityId)) {
+      // if a document is in trash or in quarantine, we cannot check it because it is not indexed.
       // so we return true to remove it from the queue
       return true;
     }
@@ -146,17 +146,17 @@ public class FileDlpConnector extends DlpServiceConnector {
     return false;
   }
 
-  private boolean isInTrash(String entityId) {
+  private boolean isInTrashOrQuarantine(String entityId) {
     ExtendedSession session = null;
     try {
       session = (ExtendedSession) WCMCoreUtils.getSystemSessionProvider()
                                               .getSession(COLLABORATION_WS, repositoryService.getCurrentRepository());
       Node node = session.getNodeByIdentifier(entityId);
-      boolean result = trashService.isInTrash(node);
-      LOGGER.debug("Item {} isInTrash={}", entityId, result);
+      boolean result = trashService.isInTrash(node) || node.getPath().startsWith("/" + DLP_QUARANTINE_FOLDER + "/");
+      LOGGER.debug("Item {} isInTrashOrQuarantine={}", entityId, result);
       return result;
     } catch (Exception e) {
-      LOGGER.error("Error when check if node {} is in trash", entityId, e);
+      LOGGER.error("Error when check if node {} is in trash or in quarantine", entityId, e);
     } finally {
       if (session != null) {
         session.logout();
